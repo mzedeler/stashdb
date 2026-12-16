@@ -102,5 +102,6 @@ a text.
 
 - `@slow`: takes up to a minute or needs much memory. Left out unless `STASHDB_SLOW=1` is set. CI
   runs these too.
+- `@serial`: needs so much memory or disk space that nothing else should run at the same time.
 - `@pending`: describes something that isn't implemented yet. Use it only while working on that
   feature, and remove it when the feature is done.

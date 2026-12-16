@@ -9,8 +9,8 @@ use std::time::Duration;
 use cucumber::{given, then, when};
 use tokio::time::{Instant, sleep};
 
-use crate::server::{Failure, Server};
-use crate::world::World;
+use crate::server::{Exit, Server};
+use crate::world::{Reply, World};
 
 /// Longer than it takes to elect a leader.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -57,7 +57,7 @@ impl Cluster {
         self.directory.join(number.to_string())
     }
 
-    async fn try_start(&mut self, number: u64) -> Result<(), Failure> {
+    async fn try_start(&mut self, number: u64) -> Result<(), Exit> {
         let servers: Vec<_> = self
             .addresses
             .iter()
@@ -85,8 +85,7 @@ impl Cluster {
         &self.servers[&self.current].url
     }
 
-    /// What a server thinks is the leader.
-    async fn opinion(&self, number: u64) -> Option<u64> {
+    async fn status(&self, number: u64) -> Option<serde_json::Value> {
         let url = format!("http://{}/status", self.addresses[&number]);
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -94,8 +93,12 @@ impl Cluster {
             .build()
             .unwrap();
         let status = client.get(url).send().await.ok()?.bytes().await.ok()?;
-        let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
-        status["leader"].as_u64()
+        Some(serde_json::from_slice(&status).unwrap())
+    }
+
+    /// What a server thinks is the leader.
+    async fn opinion(&self, number: u64) -> Option<u64> {
+        self.status(number).await?["leader"].as_u64()
     }
 
     /// Servers that are running.
@@ -136,7 +139,7 @@ impl Cluster {
         match how {
             "killed" => self.servers.remove(&number).unwrap().kill().await,
             "told to stop" => {
-                let status = self.servers.remove(&number).unwrap().stop().await;
+                let status = self.servers.remove(&number).unwrap().stop().await.status;
                 assert!(status.success(), "the server stopped with {status}");
             }
             "frozen" => {
@@ -268,11 +271,152 @@ async fn lose_data(world: &mut World) {
     world.failure = Some(failure);
 }
 
-#[when(regex = r"^I try to use its data for a cluster of (\d+) servers$")]
+#[when(regex = r"^its data is used for server 1 of a cluster of (\d+) servers$")]
 async fn single_to_cluster(world: &mut World, size: u64) {
     let mut cluster = Cluster::new(world.cluster_dir(), size);
     std::fs::rename(world.data_dir(), cluster.data_dir(1)).unwrap();
-    world.failure = cluster.try_start(1).await.err();
+    for number in 1..=size {
+        cluster.start(number).await;
+    }
+    world.cluster = Some(cluster);
+}
+
+#[when(regex = r"^I try to use the data of server (\d+) for server (\d+)$")]
+async fn swap_data(world: &mut World, from: u64, to: u64) {
+    let cluster = world.cluster();
+    for number in [from, to] {
+        cluster.servers.remove(&number).unwrap().kill().await;
+    }
+    std::fs::remove_dir_all(cluster.data_dir(to)).unwrap();
+    std::fs::rename(cluster.data_dir(from), cluster.data_dir(to)).unwrap();
+    world.failure = cluster.try_start(to).await.err();
+}
+
+#[when(regex = r"^a new server (\d+) is started$")]
+async fn start_new_server(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    cluster.addresses.insert(number, free_address());
+    cluster.start(number).await;
+}
+
+#[when("that server is started with an empty data directory")]
+async fn start_empty(world: &mut World) {
+    let cluster = world.cluster();
+    let number = cluster.victim();
+    std::fs::remove_dir_all(cluster.data_dir(number)).unwrap();
+    cluster.start(number).await;
+}
+
+#[when("that server is started again at another address")]
+async fn move_server(world: &mut World) {
+    let cluster = world.cluster();
+    let number = cluster.victim();
+    cluster.addresses.insert(number, free_address());
+    cluster.start(number).await;
+}
+
+#[when("all servers are stopped, and started at other addresses")]
+async fn move_all(world: &mut World) {
+    let cluster = world.cluster();
+    for server in std::mem::take(&mut cluster.servers).into_values() {
+        server.kill().await;
+    }
+    for address in cluster.addresses.values_mut() {
+        *address = free_address();
+    }
+    let numbers: Vec<u64> = cluster.addresses.keys().copied().collect();
+    for number in numbers {
+        cluster.start(number).await;
+    }
+}
+
+#[when("that server stops by itself")]
+async fn stops_by_itself(world: &mut World) {
+    let cluster = world.cluster();
+    let number = cluster.victim();
+    let server = cluster.servers.remove(&number).unwrap();
+    world.failure = Some(server.exit().await);
+}
+
+/// Sends a request to the address that is for the servers.
+async fn administrate(world: &mut World, method: reqwest::Method, number: u64) {
+    let cluster = world.cluster();
+    let url = format!(
+        "http://{}/servers/{number}",
+        cluster.addresses[&cluster.current]
+    );
+    let address = cluster.addresses.get(&number).cloned().unwrap_or_default();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client.request(method, url).body(address).send().await;
+    let response = response.unwrap();
+    let reply = Reply {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: response.bytes().await.unwrap().to_vec(),
+    };
+    world.receive(reply);
+}
+
+#[when(regex = r"^I add server (\d+)$")]
+async fn add_server(world: &mut World, number: u64) {
+    administrate(world, reqwest::Method::PUT, number).await;
+}
+
+#[when("I add that server")]
+async fn add_victim(world: &mut World) {
+    let number = world.cluster().victim();
+    administrate(world, reqwest::Method::PUT, number).await;
+}
+
+#[when(regex = r"^I remove server (\d+)$")]
+async fn remove_server(world: &mut World, number: u64) {
+    world.cluster().victim = Some(number);
+    administrate(world, reqwest::Method::DELETE, number).await;
+}
+
+#[when("I remove that server")]
+async fn remove_victim(world: &mut World) {
+    let number = world.cluster().victim();
+    administrate(world, reqwest::Method::DELETE, number).await;
+}
+
+#[when("I remove the leader")]
+async fn remove_leader(world: &mut World) {
+    let cluster = world.cluster();
+    let leader = cluster.leader().await;
+    cluster.victim = Some(leader);
+    cluster.current = cluster.other_than_leader().await;
+    administrate(world, reqwest::Method::DELETE, leader).await;
+}
+
+#[then(regex = r"^the cluster consists of servers? ([\d, and]+)$")]
+async fn cluster_consists_of(world: &mut World, numbers: String) {
+    let expected: Vec<u64> = numbers
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|number| number.parse().ok())
+        .collect();
+    let cluster = world.cluster();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let mut answers = Vec::new();
+        for number in &expected {
+            let status = cluster.status(*number).await.unwrap_or_default();
+            let servers = status["servers"].as_object().cloned().unwrap_or_default();
+            let voters: Vec<u64> = servers
+                .iter()
+                .filter(|(_, server)| server["votes"] == true)
+                .map(|(number, _)| number.parse().unwrap())
+                .collect();
+            answers.push((voters, servers.len()));
+        }
+        let is_right =
+            |(voters, count): &(Vec<u64>, usize)| *voters == expected && *count == expected.len();
+        if answers.iter().all(is_right) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{answers:?}");
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[when("another server leads")]

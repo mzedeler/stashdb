@@ -1,17 +1,19 @@
-use std::io::Write;
+use std::io::{Write, stderr, stdout};
 
 use anyhow::Context;
 use clap::Parser;
 use stashdb::config::Config;
 use stashdb::server::Server;
 use tokio::signal::unix::{SignalKind, signal};
+use tracing::Level;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = Config::parse();
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(stderr.with_max_level(Level::WARN).or_else(stdout))
         .with_env_filter(
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("info,openraft=warn")),
@@ -26,9 +28,9 @@ async fn main() -> anyhow::Result<()> {
     let server = Server::bind(&config).await?;
     let address = server.local_addr()?;
 
-    // Logs go to stderr. This is the only line on stdout, so that scripts and tests can
+    // Always printed in this form, whatever is logged, so that scripts and tests can
     // find the address when the port was picked automatically.
-    let mut stdout = std::io::stdout();
+    let mut stdout = stdout();
     writeln!(stdout, "listening on http://{address}")?;
     stdout.flush()?;
 

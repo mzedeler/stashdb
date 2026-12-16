@@ -6,6 +6,7 @@
 //! answer a read.
 
 mod log;
+mod membership;
 mod network;
 mod service;
 mod state;
@@ -71,12 +72,14 @@ const RECOVERY: Duration = Duration::from_secs(60);
 const PAUSE: Duration = Duration::from_millis(50);
 
 /// What the cluster knows about each server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Member {
-    /// Which log the server had when the cluster was formed. A server that has lost its data
+    /// Which log the server had when it was added. A server that has lost its data
     /// has forgotten what it voted for and promised to keep. If it took part as if nothing
     /// had happened, changes could be lost, so it must not pass for the old one.
     instance: Uuid,
+    /// Where the other servers reach it. Empty if it has always been alone.
+    address: String,
 }
 
 impl Member {
@@ -92,10 +95,22 @@ pub struct Status {
     instance: Uuid,
     /// Whether the server has joined a cluster.
     joined: bool,
-    servers: Vec<u64>,
+    servers: BTreeMap<u64, ServerStatus>,
+    /// The servers that it was started with.
+    configured: Vec<u64>,
     leader: Option<u64>,
+    /// Whether this is the leader, and a majority agrees.
+    leads: bool,
     term: u64,
     applied: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ServerStatus {
+    address: String,
+    instance: Uuid,
+    /// A server that has just been added gets a vote when it has all data.
+    votes: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,6 +155,8 @@ struct Core {
     instance: Uuid,
     raft: Raft,
     peers: Peers,
+    /// Only one change of the servers at a time.
+    changing: Mutex<()>,
     /// Why this server can't go on.
     failure: watch::Sender<Option<String>>,
 }
@@ -213,13 +230,14 @@ impl Node {
             instance: log.instance(),
             raft,
             peers,
+            changing: Mutex::new(()),
             failure: watch::Sender::new(None),
         });
         let mut tasks = JoinSet::new();
 
         let joined = core.raft.is_initialized().await?;
         if joined {
-            core.check_servers()?;
+            core.check_server(cluster.is_some())?;
         }
         if let Some(listener) = listener {
             let router = service::router(Service {
@@ -233,10 +251,8 @@ impl Node {
             tasks.spawn(async {
                 let _ = axum::serve(listener, router).await;
             });
-            if !joined {
-                let core = Arc::clone(&core);
-                tasks.spawn(async move { core.form_cluster().await });
-            }
+            tasks.spawn(remember_addresses(core.raft.clone(), core.peers.clone()));
+            tasks.spawn(Arc::clone(&core).look_after_servers());
         } else {
             if !joined {
                 core.initialize(BTreeMap::from([(server, core.member())]))
@@ -334,18 +350,34 @@ impl Core {
     fn member(&self) -> Member {
         Member {
             instance: self.instance,
+            address: self.peers.configured(self.server).unwrap_or_default(),
         }
     }
 
     fn status(&self) -> Status {
+        let leads = self.is_leading();
+        let voters = self.voters();
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         Status {
             server: self.server,
             instance: self.instance,
             joined: metrics.membership_config.log_id().is_some(),
-            servers: self.peers.servers().collect(),
+            servers: metrics
+                .membership_config
+                .nodes()
+                .map(|(server, member)| {
+                    let status = ServerStatus {
+                        address: member.address.clone(),
+                        instance: member.instance,
+                        votes: voters.contains(server),
+                    };
+                    (*server, status)
+                })
+                .collect(),
+            configured: self.peers.configured_servers(),
             leader: metrics.current_leader,
+            leads,
             term: metrics.current_term,
             applied: metrics.last_applied.map(|id| id.index),
         }
@@ -356,13 +388,7 @@ impl Core {
         if recipient == self.member().recipient(self.server) {
             return true;
         }
-        tracing::warn!("got a request that was meant for server {recipient}");
-        let same_number = recipient
-            .split_once('/')
-            .is_some_and(|(server, _)| server == self.server.to_string());
-        if same_number && !self.status().joined {
-            self.fail("the cluster has already been formed, and this server's data is missing");
-        }
+        tracing::debug!("got a request that was meant for server {recipient}");
         false
     }
 
@@ -374,63 +400,23 @@ impl Core {
         Ok(self.raft.initialize(members).await?)
     }
 
-    /// The servers can't be changed yet, so the configuration has to match what was used when
-    /// the cluster was formed.
-    fn check_servers(&self) -> anyhow::Result<()> {
+    /// The data knows which server it belongs to.
+    fn check_server(&self, has_cluster: bool) -> anyhow::Result<()> {
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
-        let members: Vec<u64> = metrics
-            .membership_config
-            .nodes()
-            .map(|(server, _)| *server)
-            .collect();
-        let configured: Vec<u64> = self.peers.servers().collect();
+        let mut nodes = metrics.membership_config.nodes();
+        if let Some((owner, _)) = nodes.find(|(_, member)| member.instance == self.instance) {
+            anyhow::ensure!(
+                *owner == self.server,
+                "the data belongs to server {owner}, but this is server {}",
+                self.server
+            );
+        }
         anyhow::ensure!(
-            members.contains(&self.server) && members == configured,
-            "the data belongs to a cluster of servers {members:?}, but the configuration says \
-             {configured:?}. Changing the servers of a cluster is not supported yet"
+            has_cluster || metrics.membership_config.nodes().count() == 1,
+            "the data belongs to a server of a cluster, so --cluster and --server are needed"
         );
         Ok(())
-    }
-
-    /// Forms a new cluster. All servers have to be there, because the cluster remembers which
-    /// data each of them has. The one with the lowest number does it, and the others wait.
-    async fn form_cluster(&self) {
-        if self.peers.servers().min() != Some(self.server) {
-            return;
-        }
-        tracing::info!("waiting for the other servers to form a cluster");
-        loop {
-            let mut members = BTreeMap::from([(self.server, self.member())]);
-            for server in self.peers.servers().filter(|server| *server != self.server) {
-                let Ok(status) = self.peers.status(server).await else {
-                    continue;
-                };
-                if status.server != server || status.servers != self.status().servers {
-                    tracing::warn!("server {server} has a different configuration");
-                    continue;
-                }
-                if status.joined {
-                    self.fail(
-                        "the cluster has already been formed, and this server's data is missing",
-                    );
-                    return;
-                }
-                members.insert(
-                    server,
-                    Member {
-                        instance: status.instance,
-                    },
-                );
-            }
-            if members.len() == self.peers.servers().count() {
-                if let Err(error) = self.initialize(members).await {
-                    self.fail(&format!("can't form a cluster: {error:#}"));
-                }
-                return;
-            }
-            sleep(HEARTBEAT).await;
-        }
     }
 
     /// Waits until there is a leader.
@@ -453,7 +439,7 @@ impl Core {
     /// Whether a majority has answered lately. A leader without one can't store anything, but
     /// doesn't know whether it has been replaced.
     fn has_majority(&self) -> bool {
-        if self.peers.servers().count() == 1 {
+        if self.voters().len() == 1 {
             return true;
         }
         let metrics = self.raft.metrics();
@@ -535,7 +521,7 @@ impl Core {
             .membership_config
             .membership()
             .get_node(&server)
-            .copied()
+            .cloned()
     }
 
     /// Waits until another server leads. Then the old leader may never answer.
@@ -561,9 +547,10 @@ impl Core {
                 return;
             }
             // The one that has the most.
+            let voters: Vec<u64> = metrics.membership_config.voter_ids().collect();
             let replication = metrics.replication.iter().flatten();
             replication
-                .filter(|(server, _)| **server != self.server)
+                .filter(|(server, _)| **server != self.server && voters.contains(server))
                 .max_by_key(|(_, matching)| **matching)
                 .map(|(server, _)| *server)
         };
@@ -591,6 +578,19 @@ impl Core {
             }
         })
         .await;
+    }
+}
+
+/// Tells the network where the servers are.
+async fn remember_addresses(raft: Raft, peers: Peers) {
+    let mut metrics = raft.metrics();
+    loop {
+        let membership = Arc::clone(&metrics.borrow_and_update().membership_config);
+        let members = membership.nodes();
+        peers.remember(members.map(|(server, member)| (*server, member.address.clone())));
+        if metrics.changed().await.is_err() {
+            return;
+        }
     }
 }
 

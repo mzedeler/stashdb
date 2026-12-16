@@ -1,7 +1,7 @@
 # Feature: Running the server
 
-stashdb is a single executable. It prints one line on stdout, the address it listens on,
-once it is ready. Everything else it has to say is logged to stderr.
+stashdb is a single executable. Once it is ready, it prints a line like `listening on
+http://127.0.0.1:3000`.
 
 Every setting is an option and an environment variable. The option wins.
 
@@ -84,3 +84,26 @@ Stopping it in any other way is safe too, see
 * Given a running server
 * When the server is interrupted with Ctrl+C
 * Then the server has exited successfully
+
+## Rule: Errors and warnings go to stderr, and everything else to stdout
+
+So an empty stderr means that nothing has gone wrong. A warning is about a problem that the
+server can deal with itself, such as another server of the cluster that doesn't answer.
+
+The line with the address doesn't have to be the first one, but always begins with `listening
+on`, also when `RUST_LOG` turns off all logging.
+
+### Scenario: Nothing has gone wrong
+
+* Given a running server
+* When the server is told to stop
+* Then stdout mentions `listening on http://`
+* And stdout mentions `shutting down`
+* And stderr is empty
+
+### Scenario: The server can't start
+
+* Given a file where the data directory should be
+* When I try to start the server
+* Then stderr mentions `data directory`
+* And stdout is empty

@@ -1,9 +1,9 @@
 //! Sends requests to the other servers of the cluster.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -47,7 +47,20 @@ const LARGEST_ANSWER: usize = 1024 * 1024;
 #[derive(Clone)]
 pub struct Peers {
     client: Client<HttpConnector, Body>,
-    addresses: Arc<BTreeMap<u64, String>>,
+    /// What this server was started with.
+    configured: Arc<BTreeMap<u64, String>>,
+    book: Arc<Mutex<AddressBook>>,
+}
+
+/// Where the servers may be. The cluster and the configuration can disagree after a server has
+/// moved, so when one address fails, the other is tried next. Asking the wrong server does no
+/// harm, as every request says which one it is for.
+#[derive(Default)]
+struct AddressBook {
+    /// What the cluster knows.
+    members: BTreeMap<u64, String>,
+    /// The address that failed last.
+    failed: BTreeMap<u64, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -69,17 +82,67 @@ impl Peers {
         connector.set_connect_timeout(Some(CONNECTING));
         Self {
             client: Client::builder(TokioExecutor::new()).build(connector),
-            addresses: Arc::new(addresses),
+            configured: Arc::new(addresses),
+            book: Arc::default(),
         }
     }
 
-    pub fn servers(&self) -> impl Iterator<Item = u64> {
-        self.addresses.keys().copied()
+    fn book(&self) -> std::sync::MutexGuard<'_, AddressBook> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces what is known about the members of the cluster.
+    pub fn remember(&self, members: impl Iterator<Item = (u64, String)>) {
+        self.book().members = members.filter(|(_, address)| !address.is_empty()).collect();
+    }
+
+    /// All servers that this one has heard of, in order.
+    pub fn servers(&self) -> Vec<u64> {
+        let book = self.book();
+        let servers = self.configured.keys().chain(book.members.keys());
+        servers
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    pub fn configured_servers(&self) -> Vec<u64> {
+        self.configured.keys().copied().collect()
+    }
+
+    pub fn configured(&self, server: u64) -> Option<String> {
+        self.configured.get(&server).cloned()
+    }
+
+    fn address(&self, server: u64) -> Option<String> {
+        let book = self.book();
+        let known = [book.members.get(&server), self.configured.get(&server)];
+        let mut known = known.into_iter().flatten();
+        let first = known.next()?;
+        match known.next() {
+            Some(second) if book.failed.get(&server) == Some(first) => Some(second.clone()),
+            _ => Some(first.clone()),
+        }
+    }
+
+    fn has_failed(&self, server: u64, address: String) {
+        self.book().failed.insert(server, address);
     }
 
     /// Asks a server how it is doing, also if it doesn't have its data yet.
     pub async fn status(&self, server: u64) -> Result<Status, CallError> {
-        let request = Request::get(self.url(server, "/status"));
+        let address = self.address(server).ok_or(CallError::NotSent(server))?;
+        let status = self.status_at(server, &address).await;
+        if !status.as_ref().is_ok_and(|status| status.server == server) {
+            self.has_failed(server, address);
+        }
+        status
+    }
+
+    /// Asks the server at an address.
+    pub async fn status_at(&self, server: u64, address: &str) -> Result<Status, CallError> {
+        let request = Request::get(format!("http://{address}/status"));
         let answer = self.send(server, request, Body::empty(), ANSWERING).await?;
         serde_json::from_slice(&answer)
             .map_err(|error| CallError::Refused(server, error.to_string()))
@@ -116,15 +179,15 @@ impl Peers {
         body: Body,
         patience: Duration,
     ) -> Result<A, CallError> {
-        let request =
-            Request::post(self.url(server, path)).header(RECIPIENT, member.recipient(server));
-        let answer = self.send(server, request, body, patience).await?;
+        let address = self.address(server).ok_or(CallError::NotSent(server))?;
+        let request = Request::post(format!("http://{address}{path}"))
+            .header(RECIPIENT, member.recipient(server));
+        let answer = self.send(server, request, body, patience).await;
+        if answer.is_err() {
+            self.has_failed(server, address);
+        }
+        let answer = answer?;
         postcard::from_bytes(&answer).map_err(|error| CallError::Refused(server, error.to_string()))
-    }
-
-    fn url(&self, server: u64, path: &str) -> String {
-        let address = self.addresses.get(&server).map_or("", String::as_str);
-        format!("http://{address}{path}")
     }
 
     async fn send(
@@ -149,6 +212,10 @@ impl Peers {
             let answer = read(response)
                 .await
                 .map_err(|_| CallError::NoAnswer(server))?;
+            // Another server has this address, or the server has lost its data.
+            if status == StatusCode::MISDIRECTED_REQUEST {
+                return Err(CallError::NotSent(server));
+            }
             if status != StatusCode::OK {
                 let reason = String::from_utf8_lossy(&answer).trim().to_owned();
                 return Err(CallError::Refused(server, reason));
@@ -173,7 +240,7 @@ impl RaftNetworkFactory<Types> for Peers {
         Peer {
             peers: self.clone(),
             server: target,
-            member: *member,
+            member: member.clone(),
         }
     }
 }

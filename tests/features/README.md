@@ -48,6 +48,8 @@ chapters in order, or pick what you need.
 - [Forming a cluster](6_clusters/forming_a_cluster.feature.md): how to start several servers that
   work together
 - [Using a cluster](6_clusters/using_a_cluster.feature.md): every server gives the same answers
+- [Changing the servers](6_clusters/changing_the_servers.feature.md): adding, removing and
+  replacing them
 - [When servers fail](6_clusters/when_servers_fail.feature.md): what happens, and what clients
   should do
 

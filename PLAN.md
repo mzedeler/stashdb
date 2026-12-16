@@ -95,6 +95,12 @@ Dependencies are added in the step that first needs them.
    data gets another ID, and refuses to take part, because it has forgotten its votes.
 10. The node with the lowest number forms the cluster, once it has reached all others.
 11. A leader that stops hands over to a follower first.
+12. The members and their addresses are in the replicated log. `--cluster` is only used to form a
+    cluster, and to find it. When an address fails, the other known one is tried. That is safe,
+    because every request between nodes names the instance it is for.
+13. A new node gets no vote until it has the data. The leader takes care of that, and finishes
+    what an earlier leader had begun.
+14. A change of the members is refused if it would leave the cluster without a running majority.
 
 Three nodes survive one failure. Two nodes survive none.
 
@@ -125,11 +131,11 @@ remains the default.
 4. **Raft with one member (done).** Every scenario stays green.
 5. **Three nodes (done).** Elections, forwarding, failover, and snapshots for nodes that were away
    for long. The cluster port has no protection until step 7.
-6. **Membership.** Adding, removing and replacing nodes, and making a cluster of a single server
-   with data.
+6. **Membership (done).** Adding, removing, replacing and moving nodes, and making a cluster of a
+   single server with data.
 7. **Hardening.** TLS, bearer auth, metrics, backup, fault tests with `turmoil`, caching
    headers for objects, paging of large listings, and removal of old tombstones (they are
-   kept forever until then).
+   kept forever until then). Also a way to continue when most nodes are lost forever.
 
 ## Old bugs to guard against
 

@@ -31,7 +31,8 @@ Clients use the addresses in `--listen`.
 ## Rule: All servers have to be there when a cluster is formed
 
 The cluster remembers which servers belong to it. When it has been formed, it no longer needs
-all of them.
+all of them, and the list is only used to find them. Changing the list doesn't change the
+cluster, see [Changing the servers](changing_the_servers.feature.md).
 
 ### Scenario: A cluster of three
 
@@ -60,19 +61,16 @@ Requests wait for ten seconds before the server gives up on them.
 * When all servers are killed and started again
 * Then GET `/a` returns `hello` on every server
 
-## Rule: The servers of a cluster can't be changed yet
+## Rule: A server only starts with its own data and number
 
-That includes making a cluster of a single server with data. [PLAN.md](../../../PLAN.md) has
-more about what is coming. The addresses may change: stop all servers, and start them with the
-new list.
+The data directory belongs to one server of one cluster. The list must contain the server
+itself.
 
-### Scenario: The data of a single server
+### Scenario: The data of another server
 
-* Given a running server
-* And the object `/a` contains `hello`
-* When the server is told to stop
-* And I try to use its data for a cluster of 3 servers
-* Then the server has exited with an error mentioning `not supported yet`
+* Given a cluster of 3 servers
+* When I try to use the data of server 2 for server 3
+* Then the server has exited with an error mentioning `the data belongs to server 2`
 
 ### Scenario: A server that isn't in the list
 

@@ -38,7 +38,7 @@ pub(crate) const NUMBERS: TableDefinition<&str, u64> = TableDefinition::new("num
 const REVISION: &str = "revision";
 /// Which version of this layout the file uses.
 const FORMAT: &str = "format";
-const CURRENT_FORMAT: u64 = 3;
+const CURRENT_FORMAT: u64 = 4;
 /// Where in the Raft log the store is. Has at most one row.
 pub(crate) const POSITION: TableDefinition<(), &[u8]> = TableDefinition::new("position");
 /// Which log the store belongs to. Has at most one row, and isn't part of snapshots.

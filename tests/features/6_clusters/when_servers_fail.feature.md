@@ -78,7 +78,10 @@ The other server has passed the change on to the leader, which doesn't answer an
 
 ## Rule: A cluster without a majority doesn't answer
 
-It can't know what the other servers have agreed on meanwhile. Wrong answers would be worse than
+When more than half of the servers are lost forever, there is no way yet to continue with the
+rest, so replace a broken server soon.
+
+Without a majority, a server can't know what the other servers have agreed on meanwhile. Wrong answers would be worse than
 none.
 
 `@slow`
@@ -129,7 +132,7 @@ A frozen server doesn't know that time has passed, and still believes that it le
 * And I use that server
 * Then GET `/a` returns `2`
 
-`@slow`
+`@slow @serial`
 
 ### Scenario: Missing more than the log contains
 
@@ -143,13 +146,13 @@ copy of everything. See also
 * And I use that server
 * Then `/c/` contains 25 objects of 16 MiB
 
-## Rule: A server that has lost its data can't come back
+## Rule: A server that has lost its data can't just come back
 
 It has forgotten what it promised to the others. If it took part again as if nothing had
 happened, acknowledged changes could be lost. It therefore stops with an explanation.
 
-Replacing a server is not supported yet, see [PLAN.md](../../../PLAN.md). Until then, a cluster
-of three that has lost the disk of one server works, but can't afford to lose another one.
+The other servers go on without it. [Changing the servers](changing_the_servers.feature.md)
+explains how to replace it.
 
 **Never start a server of a cluster from a backup.** It would also have forgotten promises, but
 can't notice that itself.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Request, State as Shared};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
@@ -15,12 +15,16 @@ use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::spawn_blocking;
 
+use super::membership::{Change, Changed};
 use super::network::RECIPIENT;
-use super::{Core, LogId, Types};
+use super::{Core, Error, LogId, Types};
+use crate::config::check_address;
 use crate::snapshot::Snapshot;
 
 /// Room for the largest body and what is sent along with it.
 const LARGEST_REQUEST: usize = 80 * 1024 * 1024;
+
+const LONGEST_ADDRESS: usize = 1024;
 
 pub struct Service {
     pub core: Arc<Core>,
@@ -68,6 +72,12 @@ async fn handle(
     if request.method() == Method::GET && request.uri().path() == "/status" {
         return Ok(axum::Json(core.status()).into_response());
     }
+    if let Some(server) = request.uri().path().strip_prefix("/servers/") {
+        let Ok(server) = server.parse() else {
+            return Ok((StatusCode::NOT_FOUND, "Servers have numbers\n").into_response());
+        };
+        return change_servers(core, server, request).await;
+    }
     let recipient = request.headers().get(RECIPIENT);
     let recipient = recipient.and_then(|value| value.to_str().ok());
     if !core.is_me(recipient.unwrap_or_default()) {
@@ -94,9 +104,41 @@ async fn handle(
             reply(&raft.install_full_snapshot(vote, snapshot).await?)
         }
         "/v1/submit" => reply(&core.submit_here(read(body).await?).await),
+        "/v1/servers" => reply(&core.change_here(read(body).await?).await),
         "/v1/read" => reply(&core.read_here().await),
         _ => Err(Refusal::Broken(format!("{path} is not known"))),
     }
+}
+
+/// What somebody who runs the cluster asks for.
+async fn change_servers(core: &Core, server: u64, request: Request) -> Result<Response, Refusal> {
+    let is_addition = request.method() == Method::PUT;
+    let change = if is_addition {
+        let body = to_bytes(request.into_body(), LONGEST_ADDRESS).await?;
+        let address = String::from_utf8_lossy(&body).trim().to_owned();
+        if let Err(problem) = check_address(&address) {
+            return Ok((StatusCode::BAD_REQUEST, problem + "\n").into_response());
+        }
+        Change::Set { server, address }
+    } else if request.method() == Method::DELETE {
+        Change::Remove { server }
+    } else {
+        let allow = [(header::ALLOW, "PUT, DELETE")];
+        return Ok((StatusCode::METHOD_NOT_ALLOWED, allow).into_response());
+    };
+    let (status, text) = match core.change_servers(change).await {
+        Ok(Changed::Done) if is_addition => (StatusCode::OK, "The server has a vote".to_owned()),
+        Ok(Changed::Done) => (StatusCode::OK, "The server has been removed".to_owned()),
+        Ok(Changed::CatchingUp) => (
+            StatusCode::ACCEPTED,
+            "The server is copying the data, and will get a vote when it is done".to_owned(),
+        ),
+        Ok(Changed::NotFound) => (StatusCode::NOT_FOUND, "There is no such server".to_owned()),
+        Ok(Changed::Refused(reason)) => (StatusCode::CONFLICT, reason),
+        Err(error @ Error::NoLeader) => (StatusCode::SERVICE_UNAVAILABLE, error.to_string()),
+        Err(error @ Error::Unknown) => (StatusCode::GATEWAY_TIMEOUT, error.to_string()),
+    };
+    Ok((status, text + "\n").into_response())
 }
 
 async fn read<T: DeserializeOwned + Send + 'static>(body: Body) -> Result<T, Refusal> {

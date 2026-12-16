@@ -141,7 +141,7 @@ async fn stop(world: &mut World) {
 
 #[when("the server is restarted")]
 async fn restart(world: &mut World) {
-    let status = world.take_server().stop().await;
+    let status = world.take_server().stop().await.status;
     assert!(status.success(), "the server stopped with {status}");
     world.start_again().await;
 }
@@ -162,8 +162,31 @@ async fn exited_successfully(world: &mut World) {
     if let Some(stopping) = world.stopping.take() {
         world.exit = Some(stopping.await.unwrap());
     }
-    let status = world.exit.expect("the server wasn't stopped");
+    let status = world.exit().status;
     assert!(status.success(), "the server stopped with {status}");
+}
+
+#[then(regex = r#"^stdout mentions "([^"]*)"$"#)]
+async fn stdout_mentions(world: &mut World, text: String) {
+    let stdout = &world.exit().stdout;
+    assert!(stdout.contains(&text), "{stdout}");
+}
+
+#[then(regex = r#"^stderr mentions "([^"]*)"$"#)]
+async fn stderr_mentions(world: &mut World, text: String) {
+    let stderr = &world.exit().stderr;
+    assert!(stderr.contains(&text), "{stderr}");
+}
+
+#[then(regex = r"^(stdout|stderr) is empty$")]
+async fn output_is_empty(world: &mut World, name: String) {
+    let exit = world.exit();
+    let output = if name == "stdout" {
+        &exit.stdout
+    } else {
+        &exit.stderr
+    };
+    assert!(output.is_empty(), "{output}");
 }
 
 #[then(regex = r#"^the server has exited with an error mentioning "([^"]*)"$"#)]

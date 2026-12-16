@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::ExitStatus;
 use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
@@ -12,7 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::cluster::Cluster;
 use crate::connection::Upload;
-use crate::server::{Failure, Server};
+use crate::server::{Exit, Server};
 
 /// Request headers, as listed in a scenario.
 pub type Headers = Vec<(String, String)>;
@@ -63,9 +62,9 @@ pub struct World {
     /// Used instead of `server` in scenarios about several servers.
     pub cluster: Option<Cluster>,
     /// The exit of a server that was told to stop in the background.
-    pub stopping: Option<JoinHandle<ExitStatus>>,
-    pub failure: Option<Failure>,
-    pub exit: Option<ExitStatus>,
+    pub stopping: Option<JoinHandle<Exit>>,
+    pub failure: Option<Exit>,
+    pub exit: Option<Exit>,
     reply: Option<Reply>,
     /// The latest target seen for each `rel`, so that a reader can carry on from its
     /// "next" link after other requests have been made.
@@ -155,6 +154,12 @@ impl World {
     /// Starts the server again with the same data and options.
     pub async fn start_again(&mut self) {
         self.start(self.options.clone()).await;
+    }
+
+    /// How the server ended, or why it didn't start.
+    pub fn exit(&self) -> &Exit {
+        let exit = self.exit.as_ref().or(self.failure.as_ref());
+        exit.expect("the server hasn't ended")
     }
 
     pub fn take_server(&mut self) -> Server {

@@ -72,6 +72,20 @@ impl Config {
     }
 }
 
+pub fn check_address(address: &str) -> Result<(), String> {
+    let has_port = address
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+    let is_url = format!("http://{address}/")
+        .parse::<axum::http::Uri>()
+        .is_ok();
+    if has_port && is_url {
+        Ok(())
+    } else {
+        Err(format!("\"{address}\" isn't an address with a port"))
+    }
+}
+
 fn parse_servers(text: &str) -> Result<BTreeMap<u64, String>, String> {
     let mut servers = BTreeMap::new();
     for server in text.split(',') {
@@ -82,12 +96,7 @@ fn parse_servers(text: &str) -> Result<BTreeMap<u64, String>, String> {
         let number = number
             .parse()
             .map_err(|_| format!("\"{number}\" isn't a number"))?;
-        let has_port = address
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
-        if !has_port {
-            return Err(format!("\"{address}\" isn't an address with a port"));
-        }
+        check_address(address)?;
         if servers.values().any(|other| other == address) {
             return Err(format!("{address} is used twice"));
         }

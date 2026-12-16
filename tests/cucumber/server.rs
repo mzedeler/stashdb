@@ -4,8 +4,9 @@ use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -16,13 +17,15 @@ const PATIENCE: Duration = Duration::from_secs(10);
 pub struct Server {
     process: Child,
     pub url: String,
-    errors: JoinHandle<String>,
+    stdout: JoinHandle<String>,
+    stderr: JoinHandle<String>,
 }
 
-/// What a server left behind when it failed to start.
+/// What a server left behind when it ended.
 #[derive(Debug)]
-pub struct Failure {
+pub struct Exit {
     pub status: ExitStatus,
+    pub stdout: String,
     pub stderr: String,
 }
 
@@ -31,7 +34,7 @@ impl Server {
         data_dir: &Path,
         options: &[String],
         environment: &[(String, String)],
-    ) -> Result<Self, Failure> {
+    ) -> Result<Self, Exit> {
         let mut process = Command::new(env!("CARGO_BIN_EXE_stashdb"))
             .args(["--listen", "127.0.0.1:0", "--data-dir"])
             .arg(data_dir)
@@ -44,51 +47,48 @@ impl Server {
             .spawn()
             .expect("can't run the stashdb executable");
 
-        // Keep reading stderr for as long as the server runs, so it never blocks on a
-        // full pipe.
-        let mut stderr = process.stderr.take().unwrap();
-        let errors = tokio::spawn(async move {
-            let mut text = Vec::new();
-            stderr.read_to_end(&mut text).await.unwrap();
-            String::from_utf8_lossy(&text).into_owned()
-        });
-
-        let mut line = String::new();
-        let mut stdout = BufReader::new(process.stdout.take().unwrap());
-        timeout(PATIENCE, stdout.read_line(&mut line))
+        let (announce, announced) = oneshot::channel();
+        let stdout = collect(process.stdout.take().unwrap(), Some(announce));
+        let stderr = collect(process.stderr.take().unwrap(), None);
+        // Fails if the server exits without announcing anything.
+        let url = timeout(PATIENCE, announced)
             .await
-            .expect("the server didn't announce its address in time")
-            .unwrap();
-
-        match line.trim().strip_prefix("listening on ") {
-            Some(url) => Ok(Self {
-                process,
-                url: url.to_owned(),
-                errors,
-            }),
-            None => Err(Failure {
-                status: wait(&mut process).await,
-                stderr: errors.await.unwrap(),
-            }),
+            .expect("the server didn't announce its address in time");
+        let mut server = Self {
+            process,
+            url: String::new(),
+            stdout,
+            stderr,
+        };
+        match url {
+            Ok(url) => {
+                server.url = url;
+                Ok(server)
+            }
+            Err(_) => Err(server.exit().await),
         }
     }
 
     /// Asks the server to stop, like an init system would.
-    pub async fn stop(self) -> ExitStatus {
+    pub async fn stop(self) -> Exit {
         self.stop_with("TERM").await
     }
 
-    pub async fn stop_with(mut self, signal: &str) -> ExitStatus {
+    pub async fn stop_with(self, signal: &str) -> Exit {
         self.signal(signal).await;
-        wait(&mut self.process).await
+        self.exit().await
     }
 
     /// Waits for a server that stops by itself.
-    pub async fn exit(mut self) -> Failure {
-        let status = wait(&mut self.process).await;
-        Failure {
+    pub async fn exit(mut self) -> Exit {
+        let status = timeout(PATIENCE, self.process.wait())
+            .await
+            .expect("the server didn't exit in time")
+            .unwrap();
+        Exit {
             status,
-            stderr: self.errors.await.unwrap(),
+            stdout: self.stdout.await.unwrap(),
+            stderr: self.stderr.await.unwrap(),
         }
     }
 
@@ -109,9 +109,24 @@ impl Server {
     }
 }
 
-async fn wait(process: &mut Child) -> ExitStatus {
-    timeout(PATIENCE, process.wait())
-        .await
-        .expect("the server didn't exit in time")
-        .unwrap()
+/// Reads output for as long as the server runs, so that it never blocks on a full pipe. Passes
+/// on the address when the server announces it.
+fn collect(
+    output: impl AsyncRead + Send + Unpin + 'static,
+    mut announce: Option<oneshot::Sender<String>>,
+) -> JoinHandle<String> {
+    tokio::spawn(async move {
+        let mut text = String::new();
+        let mut lines = BufReader::new(output).lines();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some(url) = line.strip_prefix("listening on ")
+                && let Some(announce) = announce.take()
+            {
+                let _ = announce.send(url.to_owned());
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text
+    })
 }
