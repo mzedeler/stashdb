@@ -3,7 +3,7 @@
 //! A thread does all the writing, so that Raft can send heartbeats while a large body is on
 //! its way to the disk. Entries can be read as soon as they are handed to the thread.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs::File;
 use std::io;
@@ -12,9 +12,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Context;
-use openraft::OptionalSend;
-use openraft::alias::{EntryOf, LogIdOf, VoteOf};
+use openraft::alias::{EntryOf, LeaderIdOf, LogIdOf, MembershipOf, VoteOf};
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
+use openraft::vote::RaftLeaderIdExt;
+use openraft::{EntryPayload, Membership, OptionalSend};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -22,7 +23,7 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
-use super::Types;
+use super::{Member, Types};
 
 type Entry = EntryOf<Types>;
 type LogId = LogIdOf<Types>;
@@ -39,6 +40,8 @@ const VOTE: &str = "vote";
 const PURGED: &str = "purged";
 /// Made up when the log is created. Tells this log from a new, empty one.
 const INSTANCE: &str = "instance";
+/// The instance before the server was separated from its cluster.
+const FORMER_INSTANCE: &str = "former instance";
 
 const CACHE_SIZE: usize = 64 * 1024 * 1024;
 
@@ -138,6 +141,75 @@ impl Log {
 
     pub fn instance(&self) -> Uuid {
         self.instance
+    }
+
+    /// Whether the log had another instance before. The store may not know about the new one yet.
+    pub fn was(&self, instance: Uuid) -> anyhow::Result<bool> {
+        let transaction = self.database.begin_read()?;
+        let former: Option<Uuid> = read(&transaction.open_table(VALUES)?, FORMER_INSTANCE)?;
+        Ok(former == Some(instance))
+    }
+
+    /// The last membership that is in the log, if any.
+    pub fn last_membership(&self) -> anyhow::Result<Option<MembershipOf<Types>>> {
+        let transaction = self.database.begin_read()?;
+        for entry in transaction.open_table(ENTRIES)?.iter()?.rev() {
+            let entry: Entry = decode(entry?.1.value())?;
+            if let EntryPayload::Membership(membership) = entry.payload {
+                return Ok(Some(membership));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Adds an entry that makes a server the only member, as if the others had agreed. The log
+    /// gets a new instance, so that the others can't take it for the server they knew. That
+    /// keeps them from changing it if they come back. Returns the instance.
+    pub fn begin_alone(
+        &self,
+        server: u64,
+        mut member: Member,
+        applied: Option<LogId>,
+    ) -> anyhow::Result<Uuid> {
+        let instance = Uuid::new_v4();
+        member.instance = instance;
+        let last = self.contents()?.last;
+        let transaction = begin(&self.database)?;
+        if let Some(applied) = applied.filter(|_| applied > last) {
+            // The store has just been copied from another server. What the log has is older.
+            write(&transaction, PURGED, &applied)?;
+            remove(&transaction, ..=applied.index)?;
+        }
+        let last = last.max(applied).context("the log is empty")?;
+        let vote: Option<Vote> = read(&transaction.open_table(VALUES)?, VOTE)?;
+        let term = vote.map_or(0, |vote| vote.leader_id().term);
+        let term = term.max(last.committed_leader_id().term) + 1;
+        let vote = Vote::new(term, server);
+        let id = LogId::new(
+            LeaderIdOf::<Types>::new_committed(term, server),
+            last.index + 1,
+        );
+        let membership = Membership::new(
+            vec![BTreeSet::from([server])],
+            BTreeMap::from([(server, member)]),
+        )?;
+        let entry = Entry {
+            log_id: id,
+            payload: EntryPayload::Membership(membership),
+        };
+        let encoded = postcard::to_stdvec(&entry)?;
+        let summary = postcard::to_stdvec(&(id, encoded.len() as u64))?;
+        transaction
+            .open_table(ENTRIES)?
+            .insert(id.index, encoded.as_slice())?;
+        transaction
+            .open_table(SUMMARIES)?
+            .insert(id.index, summary.as_slice())?;
+        write(&transaction, VOTE, &vote)?;
+        write(&transaction, FORMER_INSTANCE, &self.instance)?;
+        write(&transaction, INSTANCE, &instance)?;
+        transaction.commit()?;
+        Ok(instance)
     }
 
     /// What is on disk.

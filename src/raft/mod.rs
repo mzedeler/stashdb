@@ -8,8 +8,16 @@
 mod log;
 mod membership;
 mod network;
+mod recovery;
 mod service;
+#[cfg(test)]
+mod simulation;
 mod state;
+#[cfg(not(test))]
+mod transport;
+#[cfg(test)]
+#[path = "simulation/transport.rs"]
+mod transport;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -23,7 +31,6 @@ use openraft::errors::{ClientWriteError, RaftError};
 use openraft::raft::linearizable_read::Linearizer;
 use openraft::{Config, Instant as _, ReadPolicy, SnapshotPolicy};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::{JoinSet, spawn_blocking};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -31,6 +38,7 @@ use uuid::Uuid;
 
 use self::log::{Log, Size};
 use self::network::{CallError, Peers};
+pub use self::recovery::forget_other_servers;
 use self::service::Service;
 use self::state::State;
 use crate::config::Cluster;
@@ -103,6 +111,9 @@ pub struct Status {
     leads: bool,
     term: u64,
     applied: Option<u64>,
+    /// The end of the log. If most servers are lost, the one where this is highest has most
+    /// data. The term counts first.
+    newest: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -186,7 +197,7 @@ impl Node {
         let listener = match cluster {
             Some(_) => {
                 let address = &addresses[&server];
-                let listener = TcpListener::bind(address)
+                let listener = transport::listen(address)
                     .await
                     .with_context(|| format!("can't listen on {address} for the cluster"))?;
                 Some(listener)
@@ -244,9 +255,6 @@ impl Node {
                 core: Arc::clone(&core),
                 data_dir: data_dir.to_owned(),
                 receiving: Mutex::new(()),
-            });
-            let listener = axum::serve::ListenerExt::tap_io(listener, |connection| {
-                let _ = connection.set_nodelay(true);
             });
             tasks.spawn(async {
                 let _ = axum::serve(listener, router).await;
@@ -337,6 +345,10 @@ impl Node {
         }
     }
 
+    pub fn is_leading(&self) -> bool {
+        self.core.is_leading()
+    }
+
     /// Stops taking part. If this server leads, it lets another one take over first, so that
     /// nobody has to wait for an election.
     pub async fn stop(&self) {
@@ -357,6 +369,8 @@ impl Core {
     fn status(&self) -> Status {
         let leads = self.is_leading();
         let voters = self.voters();
+        let last = self.raft.data_metrics().borrow_watched().last_log;
+        let newest = last.map(|id| (id.committed_leader_id().term, id.index));
         let metrics = self.raft.metrics();
         let metrics = metrics.borrow_watched();
         Status {
@@ -380,6 +394,7 @@ impl Core {
             leads,
             term: metrics.current_term,
             applied: metrics.last_applied.map(|id| id.index),
+            newest,
         }
     }
 
@@ -629,6 +644,10 @@ async fn clean_up(raft: Raft, log: Log, largest: Size) {
 /// missing.
 fn check_consistency(log: &Log, store: &Store) -> anyhow::Result<()> {
     match store.log()? {
+        // Was interrupted between writing the two files.
+        Some(former) if former != log.instance() && log.was(former)? => {
+            store.set_log(log.instance())?;
+        }
         Some(expected) => anyhow::ensure!(
             expected == log.instance(),
             "the log is missing or belongs to other data"
@@ -778,6 +797,39 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("the log is missing"), "{error}");
+    }
+
+    /// The log and the store are separate files, and a crash can come in between.
+    #[tokio::test]
+    async fn separating_a_server_can_be_interrupted() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = open(&directory);
+        let node = Node::start(directory.path(), Arc::clone(&store), None)
+            .await
+            .unwrap();
+        node.submit(put("/a", vec![1])).await.unwrap();
+        stop(node).await;
+        let log = Log::open(directory.path()).unwrap();
+        let applied = State::new(Arc::clone(&store))
+            .read_position()
+            .unwrap()
+            .applied;
+        log.begin_alone(1, Member::default(), applied).unwrap();
+        drop(log);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let node = Node::start(directory.path(), Arc::clone(&store), None)
+            .await
+            .unwrap();
+        assert_eq!(body(&store, "/a"), Some(vec![1]));
+        let outcome = node.submit(put("/a", vec![2])).await.unwrap();
+        assert_eq!(outcome, Outcome::Replaced);
+        stop(node).await;
+
+        // A log that has nothing to do with the store is still refused.
+        let log = Log::open(directory.path()).unwrap();
+        store.set_log(Uuid::new_v4()).unwrap();
+        assert!(check_consistency(&log, &store).is_err());
     }
 
     #[tokio::test]

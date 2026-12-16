@@ -23,7 +23,7 @@ There are two kinds of paths:
 
 ## Rule: Objects are stored with PUT and read with GET
 
-There is nothing to set up first. Any path will do, and the content can be anything. The the
+There is nothing to set up first. Any path will do, and the content can be anything. The
 chapter [Objects](../README.md#2-objects) has the details.
 
 ### Scenario: Storing something and getting it back

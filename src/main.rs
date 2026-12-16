@@ -20,6 +20,12 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    if config.forget_other_servers {
+        let forgotten = stashdb::raft::forget_other_servers(&config.data_dir).await?;
+        tracing::info!("servers {forgotten:?} have been forgotten. This server can continue alone");
+        return Ok(());
+    }
+
     // Install the handlers before announcing the address, so that a signal sent as soon
     // as the server is known to be up still shuts it down cleanly.
     let mut terminate = signal(SignalKind::terminate()).context("can't handle SIGTERM")?;

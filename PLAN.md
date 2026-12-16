@@ -15,8 +15,10 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 ### Objects: paths that don't end in `/`
 
 - `PUT`, `GET`, `HEAD` and `DELETE`.
-- The body, `Content-Type` and `Content-Encoding` come back unchanged. Nothing is
-  recompressed and no headers are guessed.
+- The body, `Content-Type` and `Content-Encoding` come back unchanged, unless the client asks
+  for another compression with `Accept-Encoding`. No headers are guessed.
+- Plain bodies are stored as gzip if that is worthwhile, and compressed ones as they came. The
+  receiving node compresses, so that the log and the other nodes only see the result.
 - `PUT` answers `201` when it creates an object and `204` when it replaces one.
   (stashdb3 always answered `201`.)
 - `DELETE` answers `204`, or `404` if there was nothing to delete.
@@ -26,7 +28,7 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 - A malformed `If-Match` or `If-None-Match` gets `400`, because ignoring it could
   overwrite data the client meant to protect. So does `PUT` with `Content-Range`.
 - `ETag` is strong and the same for `PUT`, `GET` and `HEAD`. It covers the body and
-  the stored headers.
+  the stored headers. With another compression than the uploaded one, it has a suffix.
 - `If-Match` and `If-None-Match` are evaluated when the write is applied, so
   compare-and-swap is safe under concurrency.
 
@@ -40,6 +42,8 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 - Each feed response carries `Revision` and `Link` with `rel=next`, plus
   `rel=canonical` when it describes an object.
 - A deleted object appears as `204` with a `Tombstone` header.
+- Tombstones are removed after 30 days, or `--keep-tombstones`. A reader that may have missed one
+  gets `410`, with a link with `rel=first`.
 - At the end of the feed: `204`, with a `next` link that can be retried.
 - `Long-Poll: true` holds the request open until there is a change. After 50 seconds, or
   when the server stops, it answers like the end of the feed, and the client can retry.
@@ -101,6 +105,12 @@ Dependencies are added in the step that first needs them.
 13. A new node gets no vote until it has the data. The leader takes care of that, and finishes
     what an earlier leader had begun.
 14. A change of the members is refused if it would leave the cluster without a running majority.
+15. Old tombstones are removed by a replicated command that the leader proposes, so all nodes
+    remove the same ones. Each collection remembers the last revision that it has removed. Readers
+    who haven't come that far get `410`.
+16. `--forget-other-servers` makes one node the only member by adding an entry to its log that
+    nobody has agreed to. It also gives the log a new instance ID, so the old members and this one
+    refuse each other's requests.
 
 Three nodes survive one failure. Two nodes survive none.
 
@@ -133,9 +143,11 @@ remains the default.
    for long. The cluster port has no protection until step 7.
 6. **Membership (done).** Adding, removing, replacing and moving nodes, and making a cluster of a
    single server with data.
-7. **Hardening.** TLS, bearer auth, metrics, backup, fault tests with `turmoil`, caching
-   headers for objects, paging of large listings, and removal of old tombstones (they are
-   kept forever until then). Also a way to continue when most nodes are lost forever.
+7. **Hardening.**
+   - Done: compression, removal of old tombstones, a way to continue when most nodes are lost
+     forever, and fault tests with `turmoil`.
+   - On hold: TLS, bearer auth, metrics, backup, caching headers for objects, and paging of large
+     listings.
 
 ## Old bugs to guard against
 
@@ -153,6 +165,8 @@ remains the default.
 
 - `tests/features` is the documentation and the specification. It runs against the real
   executable over HTTP. `DOCUMENTING.md` has the principles.
+- `src/raft/simulation.rs` runs clusters on a simulated network, where connections break and
+  servers crash.
 - Features that aren't implemented yet are tagged `@pending` and skipped. Each step of
   the plan removes the tag from the features it delivers.
 

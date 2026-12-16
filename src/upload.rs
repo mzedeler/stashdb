@@ -58,6 +58,10 @@ impl Uploads {
         Self::with_total(max_size as usize, TOTAL_SIZE)
     }
 
+    pub fn max_size(&self) -> u64 {
+        self.max_size as u64
+    }
+
     fn with_total(max_size: usize, total: usize) -> Self {
         Self {
             max_size,

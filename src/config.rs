@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -31,11 +32,21 @@ pub struct Config {
     )]
     pub max_object_size: u64,
 
+    /// How long to remember what has been deleted, such as 90s, 12h or 30d, or "forever".
+    /// Clients that follow changes and were away for longer have to begin again.
+    #[arg(long, env = "STASHDB_KEEP_TOMBSTONES", value_name = "TIME", default_value = "30d", value_parser = parse_period)]
+    pub keep_tombstones: Period,
+
     /// All servers of the cluster with a number and an address for each, including this one:
     /// 1=10.0.0.1:4000,2=10.0.0.2:4000,3=10.0.0.3:4000. The addresses are for the servers
     /// to talk to each other, and must not be reachable by anybody else.
     #[arg(long, env = "STASHDB_CLUSTER", value_name = "SERVERS", requires = "server", value_parser = parse_servers)]
     pub cluster: Option<BTreeMap<u64, String>>,
+
+    /// For when most servers of a cluster are lost forever: makes this one its only member, and
+    /// exits. Changes that only the lost servers had are lost. Needs only --data-dir.
+    #[arg(long)]
+    pub forget_other_servers: bool,
 
     /// The number of this server in the cluster.
     #[arg(
@@ -46,6 +57,10 @@ pub struct Config {
     )]
     pub server: Option<u64>,
 }
+
+/// A time span, or forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period(pub Option<Duration>);
 
 /// The servers that work together.
 #[derive(Debug, Clone)]
@@ -70,6 +85,29 @@ impl Config {
             addresses: addresses.clone(),
         }))
     }
+}
+
+fn parse_period(text: &str) -> Result<Period, String> {
+    if text == "forever" {
+        return Ok(Period(None));
+    }
+    let seconds = text
+        .char_indices()
+        .next_back()
+        .and_then(|(position, unit)| {
+            let number: u64 = text[..position].parse().ok()?;
+            let unit = match unit {
+                's' => 1,
+                'm' => 60,
+                'h' => 60 * 60,
+                'd' => 24 * 60 * 60,
+                _ => return None,
+            };
+            number.checked_mul(unit)
+        })
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(|| format!("\"{text}\" isn't like 90s, 15m, 12h, 30d or forever"))?;
+    Ok(Period(Some(Duration::from_secs(seconds))))
 }
 
 pub fn check_address(address: &str) -> Result<(), String> {
@@ -115,6 +153,30 @@ mod tests {
         Config::try_parse_from(["stashdb", "--max-object-size", value])
             .ok()
             .map(|config| config.max_object_size)
+    }
+
+    #[test]
+    fn periods_have_a_unit() {
+        let seconds = |seconds| Ok(Period(Some(Duration::from_secs(seconds))));
+        assert_eq!(parse_period("90s"), seconds(90));
+        assert_eq!(parse_period("15m"), seconds(900));
+        assert_eq!(parse_period("2h"), seconds(7200));
+        assert_eq!(parse_period("30d"), seconds(2_592_000));
+        assert_eq!(parse_period("forever"), Ok(Period(None)));
+        for wrong in [
+            "",
+            "s",
+            "0s",
+            "-1s",
+            "10",
+            "1.5h",
+            "1w",
+            "1 d",
+            "99999999999999999999d",
+            "1å",
+        ] {
+            assert!(parse_period(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

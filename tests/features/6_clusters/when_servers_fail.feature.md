@@ -6,10 +6,10 @@ acknowledged is lost, because a majority has it on disk before the client gets i
 Clients should know about all servers, and try another one when they can't connect. A server
 that can't help says what happened to a change:
 
-| Status | Meaning                                                                          |
-|--------|----------------------------------------------------------------------------------|
-| `503`  | Nothing was changed. It is safe to try again.                                    |
-| `504`  | The change may have been made, or not. Look at the object before trying again.   |
+| Status | Meaning                                                                        |
+|--------|--------------------------------------------------------------------------------|
+| `503`  | Nothing was changed. It is safe to try again.                                  |
+| `504`  | The change may have been made, or not. Look at the object before trying again. |
 
 With [conditional writes](../3_conditional_requests/conditional_writes.feature.md), repeating a
 change is always safe: if it was made the first time, the second gets `412`.
@@ -23,6 +23,9 @@ change is always safe: if it was made the first time, the second gets `412`.
 The others notice after a second or two that they don't hear from the leader, and elect a new
 one. Requests that arrive meanwhile wait, so most clients only notice a delay of about three
 seconds.
+
+Broken networks are tried out in a simulation, see
+[`nothing_is_lost_whatever_happens`](../../../src/raft/simulation.rs).
 
 A leader that is told to stop hands over first. Then there is hardly any delay, so servers can be
 restarted one by one without anybody noticing.
@@ -78,11 +81,10 @@ The other server has passed the change on to the leader, which doesn't answer an
 
 ## Rule: A cluster without a majority doesn't answer
 
-When more than half of the servers are lost forever, there is no way yet to continue with the
-rest, so replace a broken server soon.
+Without a majority, a server can't know what the other servers have agreed on meanwhile. Wrong
+answers would be worse than none.
 
-Without a majority, a server can't know what the other servers have agreed on meanwhile. Wrong answers would be worse than
-none.
+If the others won't come back, see [Losing most servers](losing_most_servers.feature.md).
 
 `@slow`
 

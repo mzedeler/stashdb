@@ -15,12 +15,10 @@ When the answer arrives, the change is safely on disk.
 ## Rule: What you PUT is what you GET
 
 The server stores the body, `Content-Type` and `Content-Encoding`, and returns them as they
-were. It guesses nothing, converts nothing and compresses nothing. Other request headers are
-not stored.
+were. It guesses nothing. Other request headers are not stored.
 
-This also means that an object stored as gzip is returned as gzip, whatever the client says
-in `Accept-Encoding`. [BACKLOG.md](../../../BACKLOG.md) has a plan for clients that can't
-handle that.
+Only when a client sends `Accept-Encoding` can the body arrive with another compression. See
+[Compression](compression.feature.md).
 
 ### Scenario: The body comes back
 
@@ -46,8 +44,8 @@ handle that.
 ### Scenario Outline: Content-Type comes back exactly as sent
 
 * When I PUT `hello` to `/a` with headers:
-  | Header       | Value  |
-  |--------------|--------|
+  | Header       | Value    |
+  |--------------|----------|
   | Content-Type | \<type\> |
 * And I GET `/a`
 * Then the header `Content-Type` is `<type>`
@@ -65,36 +63,6 @@ handle that.
 * When I PUT `hello` to `/a`
 * And I GET `/a`
 * Then there is no header `Content-Type`
-
-### Scenario: Encoded bodies are neither decoded nor re-encoded
-
-* When I PUT every possible byte to `/a` with headers:
-  | Header           | Value |
-  |------------------|-------|
-  | Content-Encoding | gzip  |
-* And I GET `/a`
-* Then the header `Content-Encoding` is `gzip`
-* And the body is every possible byte
-
-### Scenario: Several encodings come back in the same order
-
-* When I PUT `hello` to `/a` with headers:
-  | Header           | Value   |
-  |------------------|---------|
-  | Content-Encoding | deflate |
-  | Content-Encoding | gzip    |
-* And I GET `/a`
-* Then the header `Content-Encoding` is `deflate, gzip`
-
-### Scenario: Accept-Encoding doesn't change what is returned
-
-* Given the object `/a` contains `hello`
-* When I GET `/a` with headers:
-  | Header          | Value |
-  |-----------------|-------|
-  | Accept-Encoding | gzip  |
-* Then there is no header `Content-Encoding`
-* And the body is `hello`
 
 ## Rule: Objects can be replaced and deleted
 

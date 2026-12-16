@@ -4,6 +4,8 @@ use axum::http::HeaderMap;
 use axum::http::header::{HeaderName, IF_MATCH, IF_NONE_MATCH};
 use serde::{Deserialize, Serialize};
 
+use crate::object::version_of;
+
 /// What must be true of the stored object for a request to go ahead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
@@ -46,9 +48,10 @@ impl Condition {
             (Some(_), None) => false,
             (Some(Tags::Any), Some(_)) => true,
             // Strong comparison: weak tags never match.
-            (Some(Tags::List(tags)), Some(etag)) => {
-                tags.iter().any(|tag| !tag.weak && tag.value == etag)
-            }
+            // It doesn't matter with which compression the client has seen the object.
+            (Some(Tags::List(tags)), Some(etag)) => tags
+                .iter()
+                .any(|tag| !tag.weak && version_of(&tag.value) == version_of(etag)),
         }
     }
 
@@ -61,8 +64,17 @@ impl Condition {
         }
     }
 
+    /// Whether a change can go ahead. Unlike for reading, the compression makes no difference.
     pub fn holds(&self, etag: Option<&str>) -> bool {
-        self.match_holds(etag) && self.none_match_holds(etag)
+        let is_same = |tags: &[Tag], etag: &str| {
+            tags.iter()
+                .any(|tag| version_of(&tag.value) == version_of(etag))
+        };
+        self.match_holds(etag)
+            && match (&self.if_none_match, etag) {
+                (Some(Tags::List(tags)), Some(etag)) => !is_same(tags, etag),
+                _ => self.none_match_holds(etag),
+            }
     }
 }
 
@@ -139,6 +151,19 @@ mod tests {
         let condition = if_match(&[r#""a""#, r#""b""#]).unwrap();
         assert!(condition.holds(Some(r#""a""#)));
         assert!(condition.holds(Some(r#""b""#)));
+    }
+
+    #[test]
+    fn writes_ignore_the_compression() {
+        let condition = if_match(&[r#""a-gzip""#]).unwrap();
+        assert!(condition.holds(Some(r#""a""#)));
+        assert!(!condition.holds(Some(r#""b""#)));
+        let mut headers = HeaderMap::new();
+        headers.insert(IF_NONE_MATCH, r#""a-br""#.parse().unwrap());
+        let condition = Condition::from_headers(&headers).unwrap();
+        assert!(!condition.holds(Some(r#""a""#)));
+        // But a cache that has it as Brotli may need it without.
+        assert!(condition.none_match_holds(Some(r#""a""#)));
     }
 
     #[test]

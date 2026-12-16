@@ -74,6 +74,8 @@ pub struct World {
     pub remembered: Headers,
     /// The latest large body that was sent.
     pub sent: Vec<u8>,
+    /// The same as it was sent, if it was compressed.
+    pub uploaded: Vec<u8>,
     /// An upload that has begun but isn't complete.
     pub upload: Option<Upload>,
     pub long_poll: Option<JoinHandle<Reply>>,
@@ -107,6 +109,7 @@ impl World {
             etag: None,
             remembered: Headers::new(),
             sent: Vec::new(),
+            uploaded: Vec::new(),
             upload: None,
             long_poll: None,
             long_poll_started: None,
@@ -217,7 +220,7 @@ impl World {
     }
 
     pub fn receive(&mut self, reply: Reply) {
-        for rel in ["next", "canonical"] {
+        for rel in ["first", "next", "canonical"] {
             if let Some(target) = reply.link(rel) {
                 self.links.insert(rel.to_owned(), target);
             }

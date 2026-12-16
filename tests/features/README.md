@@ -16,6 +16,7 @@ chapters in order, or pick what you need.
 
 - [Storing objects](2_objects/storing.feature.md): `PUT` and `DELETE`, and what is stored
 - [Reading objects](2_objects/reading.feature.md): `GET` and `HEAD`
+- [Compression](2_objects/compression.feature.md): what is compressed, and what clients get
 - [Paths](2_objects/paths.feature.md): percent-encoding and slashes
 - [Uploads](2_objects/uploads.feature.md): broken connections, and many uploads at once
 - [The size limit](2_objects/size_limit.feature.md)
@@ -52,17 +53,19 @@ chapters in order, or pick what you need.
   replacing them
 - [When servers fail](6_clusters/when_servers_fail.feature.md): what happens, and what clients
   should do
+- [Losing most servers](6_clusters/losing_most_servers.feature.md): how to continue with the rest
 
 ## For developers
 
-| What                                           | Where                        |
-|------------------------------------------------|------------------------------|
-| The meaning of each step in the scenarios      | `tests/cucumber/steps.rs`    |
-| Clusters, and what can happen to them          | `tests/cucumber/cluster.rs`  |
-| The state of a scenario, and its HTTP client   | `tests/cucumber/world.rs`    |
-| Details that are hard to see from the outside  | the tests in each `src` file |
-| How Markdown becomes Gherkin                   | `tests/cucumber/markdown.rs` |
-| Checks that this documentation is complete     | `tests/documentation.rs`     |
+| What                                          | Where                        |
+|-----------------------------------------------|------------------------------|
+| The meaning of each step in the scenarios     | `tests/cucumber/steps.rs`    |
+| Clusters, and what can happen to them         | `tests/cucumber/cluster.rs`  |
+| The state of a scenario, and its HTTP client  | `tests/cucumber/world.rs`    |
+| Details that are hard to see from the outside | the tests in each `src` file |
+| Broken networks, and crashes at bad moments   | `src/raft/simulation.rs`     |
+| How Markdown becomes Gherkin                  | `tests/cucumber/markdown.rs` |
+| Checks that this documentation is complete    | `tests/documentation.rs`     |
 
 ```sh
 cargo test                                     # everything, except for slow scenarios

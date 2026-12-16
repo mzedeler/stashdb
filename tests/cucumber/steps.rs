@@ -1,10 +1,13 @@
 //! What the sentences in the feature files mean.
 
 use std::collections::HashSet;
+use std::io::Read;
 use std::time::{Duration, Instant, SystemTime};
 
+use axum::body::Bytes;
 use cucumber::gherkin::Step;
 use cucumber::{given, then, when};
+use stashdb::coding::Coding;
 use tokio::time::{sleep, timeout};
 
 use crate::connection::{self, Framing, Upload};
@@ -237,6 +240,46 @@ async fn put_bytes(world: &mut World, size: usize, path: String) {
     world
         .send("PUT", &path, &Headers::new(), world.sent.clone())
         .await;
+}
+
+#[when(regex = r#"^I PUT (\d+) bytes of text to "([^"]*)"(?: as "([^"]*)")?$"#)]
+async fn put_text(world: &mut World, size: usize, path: String, coding: String) {
+    let text = b"The quick brown fox jumps over the lazy dog. ";
+    world.sent = text.iter().copied().cycle().take(size).collect();
+    let mut headers = Headers::new();
+    let body = convert(&world.sent, "identity", &coding);
+    if !coding.is_empty() {
+        headers.push(("Content-Encoding".to_owned(), coding));
+    }
+    world.uploaded = body.clone();
+    world.send("PUT", &path, &headers, body).await;
+}
+
+#[then(regex = r#"^the body is the text, compressed with "([^"]*)"$"#)]
+async fn body_is_compressed_text(world: &mut World, coding: String) {
+    let body = &world.reply().body;
+    assert!(body.len() < world.sent.len() / 2, "it isn't compressed");
+    assert!(
+        convert(body, &coding, "identity") == world.sent,
+        "the body is different"
+    );
+}
+
+#[then("the body is byte for byte what I sent")]
+async fn body_is_as_uploaded(world: &mut World) {
+    assert!(world.reply().body == world.uploaded);
+}
+
+fn convert(body: &[u8], from: &str, to: &str) -> Vec<u8> {
+    let coding = |name: &str| match name {
+        "" => Coding::Plain,
+        name => Coding::from_header(Some(name.as_bytes())),
+    };
+    let body = Bytes::copy_from_slice(body);
+    let mut reader = stashdb::coding::convert(body, coding(from), coding(to)).unwrap();
+    let mut converted = Vec::new();
+    reader.read_to_end(&mut converted).unwrap();
+    converted
 }
 
 #[when(regex = r#"^I PUT (\d+) bytes to "([^"]*)" in chunks$"#)]

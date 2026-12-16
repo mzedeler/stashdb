@@ -233,6 +233,40 @@ async fn harm_server(world: &mut World, number: u64) {
     world.cluster().harm(number, "killed").await;
 }
 
+#[when(regex = r"^servers (\d+) and (\d+) are lost forever$")]
+async fn lose_servers(world: &mut World, first: u64, second: u64) {
+    let cluster = world.cluster();
+    for number in [first, second] {
+        cluster.harm(number, "killed").await;
+        std::fs::remove_dir_all(cluster.data_dir(number)).unwrap();
+    }
+}
+
+impl Cluster {
+    /// Runs the server with an option that makes it exit instead of serving.
+    async fn forget_others(&self, number: u64) -> Exit {
+        let option = "--forget-other-servers".to_owned();
+        let result = Server::start(&self.data_dir(number), &[option], &[]).await;
+        result.expect_err("the server should have exited")
+    }
+}
+
+#[when(regex = r"^server (\d+) is stopped, and forgets the other servers$")]
+async fn forget_others(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    if let Some(server) = cluster.servers.remove(&number) {
+        server.stop().await;
+    }
+    let exit = cluster.forget_others(number).await;
+    assert!(exit.status.success(), "{}", exit.stderr);
+    world.exit = Some(exit);
+}
+
+#[when(regex = r"^I try to make server (\d+) forget the other servers$")]
+async fn try_to_forget_others(world: &mut World, number: u64) {
+    world.failure = Some(world.cluster().forget_others(number).await);
+}
+
 #[when("all servers are killed and started again")]
 async fn restart_all(world: &mut World) {
     let cluster = world.cluster();
@@ -426,6 +460,7 @@ async fn another_leads(world: &mut World) {
     assert_ne!(cluster.leader().await, cluster.victim());
 }
 
+#[given(regex = r#"^GET "([^"]*)" returns "([^"]*)" on every server$"#)]
 #[then(regex = r#"^GET "([^"]*)" returns "([^"]*)" on every server$"#)]
 async fn get_everywhere(world: &mut World, path: String, body: String) {
     for number in world.cluster().healthy() {

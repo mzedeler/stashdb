@@ -7,11 +7,11 @@ do the first copy: an empty client just starts from the beginning.
 Each response describes one object, with the same body and headers as a `GET` of the object
 itself, and adds:
 
-| Header                | Meaning                                          |
-|-----------------------|--------------------------------------------------|
-| `Link`, rel=canonical | the path of the object                           |
-| `Link`, rel=next      | where to find the following change               |
-| `Revision`            | the number of this change                        |
+| Header                | Meaning                                           |
+|-----------------------|---------------------------------------------------|
+| `Link`, rel=canonical | the path of the object                            |
+| `Link`, rel=next      | where to find the following change                |
+| `Revision`            | the number of this change                         |
 | `Tombstone`           | the object has been deleted, and this is its path |
 
 At the end of the feed the status is `204`, and there is no canonical link. The client keeps
@@ -114,8 +114,8 @@ The order is checked with long random sequences of writes in
 Every change gets a number higher than all earlier ones, anywhere on the server. The numbers
 in one collection have gaps, because changes elsewhere use numbers too.
 
-Revisions survive a restart. A client can stay away for as long as it likes and carry on
-from its next link.
+Revisions survive a restart. A client can stay away and carry on from its next link later, until
+[old tombstones are removed](deletions.feature.md).
 
 ### Scenario: Every change gets a higher revision
 

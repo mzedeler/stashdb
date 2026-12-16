@@ -10,8 +10,11 @@ Every setting is an option and an environment variable. The option wins.
 | `--listen`          | `STASHDB_LISTEN`          | `127.0.0.1:3000` |
 | `--data-dir`        | `STASHDB_DATA_DIR`        | `data`           |
 | `--max-object-size` | `STASHDB_MAX_OBJECT_SIZE` | 16 MiB, in bytes |
+| `--keep-tombstones` | `STASHDB_KEEP_TOMBSTONES` | `30d`            |
 | `--cluster`         | `STASHDB_CLUSTER`         | a single server  |
 | `--server`          | `STASHDB_SERVER`          |                  |
+
+`--keep-tombstones` is explained in [Deletions](../4_collections/deletions.feature.md).
 
 The last two are for several servers that work together, see [Forming a
 cluster](../6_clusters/forming_a_cluster.feature.md).

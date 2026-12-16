@@ -5,7 +5,7 @@ feed as a *tombstone*: a `204` with a `Tombstone` header that has the path.
 
 The end of the feed is also a `204`, but without `Tombstone` and without a canonical link.
 
-Tombstones are kept forever for now.
+Tombstones are removed after 30 days, so that they don't pile up.
 
 ## Background:
 
@@ -55,7 +55,8 @@ is either an object or a tombstone for a path, never both.
 
 ## Rule: A collection doesn't disappear with its objects
 
-Otherwise its readers would miss the last deletions.
+Otherwise its readers would miss the last deletions. It exists until its last tombstone is
+removed.
 
 ### Scenario: A collection still exists when everything in it has been deleted
 
@@ -70,3 +71,64 @@ Otherwise its readers would miss the last deletions.
   ```json
   {}
   ```
+
+## Rule: Old tombstones are removed
+
+`--keep-tombstones` says when: a number with `s`, `m`, `h` or `d`, like `12h`, or `forever`.
+Choose more than the longest time that a client can be away.
+
+A client that was away for longer may have missed a deletion. It gets `410`, and a link with
+`rel=first` to the beginning of the feed. It should read the feed from there to the end, and
+then remove the objects of its copy that it hasn't come across.
+
+Clients that have read everything, and those that are just beginning, notice nothing. That is
+checked with long random sequences in [`readers_never_miss_a_deletion`](../../../src/store.rs).
+
+In a cluster, the setting of the server that leads counts. Give all servers the same.
+
+### Scenario: A reader that was away for too long
+
+* Given a running server with `--keep-tombstones 1s`
+* And the object `/c/a` contains `1`
+* And the object `/c/b` contains `2`
+* When I read the feed of `/c/` to the end
+* And I DELETE `/c/a`
+* And 2 seconds pass
+* And I follow the `next` link
+* Then the status is 410
+* And the `first` link is `/c/`
+* When I follow the `first` link
+* Then the body is `2`
+* When I follow the `next` link
+* Then the status is 204
+* And there is no header `Tombstone`
+
+### Scenario: A reader that knows about the deletion
+
+* Given a running server with `--keep-tombstones 1s`
+* And the object `/c/a` contains `1`
+* And the object `/c/b` contains `2`
+* When I DELETE `/c/a`
+* And I read the feed of `/c/` to the end
+* And 2 seconds pass
+* And the object `/c/c` contains `3`
+* And I follow the `next` link
+* Then the body is `3`
+
+### Scenario: A collection disappears with its last tombstone
+
+* Given a running server with `--keep-tombstones 1s`
+* And the object `/c/a` contains `1`
+* When I read the feed of `/c/` to the end
+* And I DELETE `/c/a`
+* And 2 seconds pass
+* And I follow the `next` link
+* Then the status is 404
+* When the object `/c/b` contains `2`
+* And I GET `/c/`
+* Then the body is `2`
+
+### Scenario: The time has to make sense
+
+* When I try to start the server with `--keep-tombstones soon`
+* Then the server has exited with an error mentioning `isn't like 90s`

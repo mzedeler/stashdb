@@ -13,7 +13,8 @@ What to use them for is described in [Conditional reads](conditional_reads.featu
 
 ## Rule: Every response about an object has the same ETag
 
-A client can use the `ETag` from whichever response it got. After a `PUT` there is no need
+The exception is a client that gets the object with [another
+compression](../2_objects/compression.feature.md). Otherwise, a client can use the `ETag` from whichever response it got. After a `PUT` there is no need
 for a `GET` to learn it.
 
 ### Scenario: PUT and GET agree on the ETag
@@ -77,9 +78,9 @@ ETags are *strong*, which means that equal ETags promise equal bytes.
 * When I PUT `hello` to `/a`
 * And I remember the ETag
 * And I PUT `hello` to `/a` with headers:
-  | Header           | Value |
-  |------------------|-------|
-  | Content-Encoding | gzip  |
+  | Header           | Value    |
+  |------------------|----------|
+  | Content-Encoding | identity |
 * Then the ETag is not the one I remember
 
 ### Scenario: Storing the same thing again keeps the ETag

@@ -12,7 +12,6 @@ use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use openraft::OptionalSend;
 use openraft::alias::{SnapshotOf, VoteOf};
@@ -28,7 +27,7 @@ use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
-use super::{LogId, Member, Status, Types};
+use super::{LogId, Member, Status, Types, transport};
 use crate::snapshot::Snapshot;
 
 /// Says which server a request is meant for.
@@ -46,7 +45,7 @@ const LARGEST_ANSWER: usize = 1024 * 1024;
 /// All servers of the cluster, and connections to them.
 #[derive(Clone)]
 pub struct Peers {
-    client: Client<HttpConnector, Body>,
+    client: Client<transport::Connector, Body>,
     /// What this server was started with.
     configured: Arc<BTreeMap<u64, String>>,
     book: Arc<Mutex<AddressBook>>,
@@ -77,11 +76,8 @@ pub enum CallError {
 
 impl Peers {
     pub fn new(addresses: BTreeMap<u64, String>) -> Self {
-        let mut connector = HttpConnector::new();
-        connector.set_nodelay(true);
-        connector.set_connect_timeout(Some(CONNECTING));
         Self {
-            client: Client::builder(TokioExecutor::new()).build(connector),
+            client: Client::builder(TokioExecutor::new()).build(transport::connector(CONNECTING)),
             configured: Arc::new(addresses),
             book: Arc::default(),
         }

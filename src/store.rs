@@ -32,13 +32,20 @@ pub(crate) const TOMBSTONES: TableDefinition<&str, u64> = TableDefinition::new("
 /// Collection and revision to the path that changed. Each path appears once, at its
 /// latest revision. It is either in `OBJECTS` or in `TOMBSTONES`.
 pub(crate) const CHANGES: TableDefinition<(&str, u64), &str> = TableDefinition::new("changes");
+/// Revision of a deletion to its time in milliseconds and the path, for finding old ones.
+pub(crate) const DELETIONS: TableDefinition<u64, (u64, &str)> = TableDefinition::new("deletions");
+/// Collection to the latest revision of a tombstone that has been removed from it. Readers
+/// that haven't come this far may have missed a deletion.
+pub(crate) const HORIZONS: TableDefinition<&str, u64> = TableDefinition::new("horizons");
 /// Single numbers, by name.
 pub(crate) const NUMBERS: TableDefinition<&str, u64> = TableDefinition::new("numbers");
 /// The revision of the latest change to anything.
 const REVISION: &str = "revision";
+/// Is 1 after a collection has disappeared along with its last tombstone.
+const HAS_FORGOTTEN: &str = "has forgotten";
 /// Which version of this layout the file uses.
 const FORMAT: &str = "format";
-const CURRENT_FORMAT: u64 = 4;
+const CURRENT_FORMAT: u64 = 5;
 /// Where in the Raft log the store is. Has at most one row.
 pub(crate) const POSITION: TableDefinition<(), &[u8]> = TableDefinition::new("position");
 /// Which log the store belongs to. Has at most one row, and isn't part of snapshots.
@@ -64,7 +71,20 @@ pub enum Command {
     Delete {
         path: String,
         condition: Condition,
+        /// In milliseconds, like all times in the store.
+        time: u64,
     },
+    /// Removes some of the tombstones that are older than a time. Repeat it until there are
+    /// none left.
+    RemoveTombstones { before: u64 },
+}
+
+/// How many tombstones one command removes. Other changes have to wait for it.
+const TOMBSTONES_AT_ONCE: usize = 1000;
+
+pub fn to_millis(time: SystemTime) -> u64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 /// Leaves out the body, because commands end up in log messages.
@@ -75,6 +95,9 @@ impl fmt::Display for Command {
                 write!(formatter, "PUT {path} ({} bytes)", body.len())
             }
             Command::Delete { path, .. } => write!(formatter, "DELETE {path}"),
+            Command::RemoveTombstones { before } => {
+                write!(formatter, "remove tombstones from before {before}")
+            }
         }
     }
 }
@@ -90,27 +113,24 @@ impl Command {
     pub fn size(&self) -> usize {
         match self {
             Command::Put { body, .. } => body.len(),
-            Command::Delete { .. } => 0,
+            Command::Delete { .. } | Command::RemoveTombstones { .. } => 0,
         }
     }
 
     /// Sets the time of the change. The server that leads decides about it, so that one
     /// clock counts.
-    pub fn set_time(&mut self, time: SystemTime) {
-        if let Command::Put { metadata, .. } = self {
-            metadata.set_modified(time);
+    pub fn set_time(&mut self, now: SystemTime) {
+        match self {
+            Command::Put { metadata, .. } => metadata.set_modified(now),
+            Command::Delete { time, .. } => *time = to_millis(now),
+            Command::RemoveTombstones { .. } => {}
         }
     }
 
-    fn path(&self) -> &str {
+    fn path(&self) -> Option<&str> {
         match self {
-            Command::Put { path, .. } | Command::Delete { path, .. } => path,
-        }
-    }
-
-    fn condition(&self) -> &Condition {
-        match self {
-            Command::Put { condition, .. } | Command::Delete { condition, .. } => condition,
+            Command::Put { path, .. } | Command::Delete { path, .. } => Some(path),
+            Command::RemoveTombstones { .. } => None,
         }
     }
 }
@@ -124,6 +144,7 @@ pub enum Outcome {
     Deleted,
     NotFound,
     ConditionFailed,
+    TombstonesRemoved,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,10 +156,38 @@ struct Record {
 /// An entry in the feed of a collection.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
-    pub revision: u64,
     pub path: String,
     /// The object as it is now, or nothing if it was deleted.
     pub object: Option<(Metadata, Option<Bytes>)>,
+}
+
+/// How far a reader of a feed has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    /// The last revision that it has read, or 0 if it has read nothing.
+    pub read: u64,
+    /// The last revision when it began. Deletions up to this one don't concern the reader,
+    /// because it can't have read the objects before they were deleted.
+    pub begun: u64,
+}
+
+impl Progress {
+    /// Only what is ahead of `read` has to be remembered.
+    pub fn begun_ahead(self) -> Option<u64> {
+        (self.begun > self.read).then_some(self.begun)
+    }
+}
+
+/// What a reader of a feed gets next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Next {
+    Change(Change, Progress),
+    /// The reader has everything.
+    End(Progress),
+    /// The reader may have missed a deletion, and has to begin again.
+    Expired,
+    /// There is no such collection.
+    NotFound,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -186,6 +235,8 @@ impl Store {
         transaction.open_table(OBJECTS)?;
         transaction.open_table(BODIES)?;
         transaction.open_table(TOMBSTONES)?;
+        transaction.open_table(DELETIONS)?;
+        transaction.open_table(HORIZONS)?;
         transaction.open_table(CHANGES)?;
         transaction.open_table(POSITION)?;
         transaction.open_table(LOG)?;
@@ -219,7 +270,7 @@ impl Store {
                 outcome,
                 Outcome::Created | Outcome::Replaced | Outcome::Deleted
             ) {
-                changed.insert(collection_of(command.path()));
+                changed.extend(command.path().map(collection_of));
             }
             outcomes.push(outcome);
         }
@@ -256,6 +307,8 @@ impl Store {
         replace(source, &target, OBJECTS)?;
         replace(source, &target, BODIES)?;
         replace(source, &target, TOMBSTONES)?;
+        replace(source, &target, DELETIONS)?;
+        replace(source, &target, HORIZONS)?;
         replace(source, &target, CHANGES)?;
         replace(source, &target, NUMBERS)?;
         replace(source, &target, POSITION)?;
@@ -281,58 +334,75 @@ impl Store {
         self.news.subscribe()
     }
 
-    /// Returns the first change in a collection after a revision, if there is one.
+    /// Returns the first change in a collection that a reader hasn't read.
     pub fn next_change(
         &self,
         collection: &str,
-        after: u64,
+        mut progress: Progress,
         with_body: bool,
-    ) -> anyhow::Result<Option<Change>> {
+    ) -> anyhow::Result<Next> {
         let transaction = self.database.begin_read()?;
         let changes = transaction.open_table(CHANGES)?;
-        let Some(entry) = changes.range(revisions(collection, after))?.next() else {
-            return Ok(None);
+        let horizons = transaction.open_table(HORIZONS)?;
+        let horizon = horizons
+            .get(collection)?
+            .map_or(0, |horizon| horizon.value());
+        if progress.read == 0 {
+            progress.begun = last_revision(&changes, collection, horizon)?;
+        } else if progress.read.max(progress.begun) < horizon {
+            return Ok(Next::Expired);
+        }
+        let Some(entry) = changes.range(revisions(collection, progress.read))?.next() else {
+            if !exists(&transaction, collection)? {
+                return Ok(Next::NotFound);
+            }
+            progress.read = progress.read.max(horizon);
+            return Ok(Next::End(progress));
         };
         let (key, path) = entry?;
         let path = path.value().to_owned();
-        Ok(Some(Change {
-            revision: key.value().1,
+        progress.read = key.value().1;
+        let change = Change {
             object: read_object(&transaction, &path, |_| with_body)?,
             path,
-        }))
+        };
+        Ok(Next::Change(change, progress))
     }
 
-    /// Returns the objects in a collection, leaving out deleted ones.
-    pub fn list(&self, collection: &str) -> anyhow::Result<Listing> {
+    /// Returns the objects in a collection, leaving out deleted ones, if it exists.
+    pub fn list(&self, collection: &str) -> anyhow::Result<Option<Listing>> {
         let transaction = self.database.begin_read()?;
+        if !exists(&transaction, collection)? {
+            return Ok(None);
+        }
         let changes = transaction.open_table(CHANGES)?;
         let tombstones = transaction.open_table(TOMBSTONES)?;
+        let horizons = transaction.open_table(HORIZONS)?;
+        let horizon = horizons
+            .get(collection)?
+            .map_or(0, |horizon| horizon.value());
         let mut listing = Listing {
-            revision: 0,
+            revision: last_revision(&changes, collection, horizon)?,
             objects: BTreeMap::new(),
         };
         for entry in changes.range(revisions(collection, 0))? {
-            let (key, path) = entry?;
+            let (_, path) = entry?;
             let path = path.value();
-            listing.revision = key.value().1;
             if tombstones.get(path)?.is_none() {
                 let name = path[collection.len()..].to_owned();
                 listing.objects.insert(name, path.to_owned());
             }
         }
-        Ok(listing)
+        Ok(Some(listing))
     }
 
-    /// A collection exists if it has ever had children, or if there is an object of the
-    /// same name. The root always exists.
-    pub fn collection_exists(&self, collection: &str) -> anyhow::Result<bool> {
+    /// Whether there is a tombstone from before a time.
+    pub fn has_tombstone_before(&self, time: u64) -> anyhow::Result<bool> {
         let transaction = self.database.begin_read()?;
-        let changes = transaction.open_table(CHANGES)?;
-        let objects = transaction.open_table(OBJECTS)?;
-        let owner = collection.strip_suffix('/').unwrap_or(collection);
-        Ok(owner.is_empty()
-            || changes.range(revisions(collection, 0))?.next().is_some()
-            || objects.get(owner)?.is_some())
+        let deletions = transaction.open_table(DELETIONS)?;
+        Ok(deletions
+            .first()?
+            .is_some_and(|(_, deletion)| deletion.value().0 < time))
     }
 
     fn begin(&self) -> anyhow::Result<WriteTransaction> {
@@ -365,6 +435,17 @@ fn read_object(
     Ok(Some((metadata, Some(body))))
 }
 
+/// A collection exists if it has children or tombstones, or if there is an object of the same
+/// name. The root always exists.
+fn exists(transaction: &ReadTransaction, collection: &str) -> anyhow::Result<bool> {
+    let changes = transaction.open_table(CHANGES)?;
+    let objects = transaction.open_table(OBJECTS)?;
+    let owner = collection.strip_suffix('/').unwrap_or(collection);
+    Ok(owner.is_empty()
+        || changes.range(revisions(collection, 0))?.next().is_some()
+        || objects.get(owner)?.is_some())
+}
+
 /// The keys in `CHANGES` of a collection's changes after a revision.
 fn revisions(collection: &str, after: u64) -> RangeInclusive<(&str, u64)> {
     (collection, after.saturating_add(1))..=(collection, u64::MAX)
@@ -378,14 +459,26 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
     let mut objects = transaction.open_table(OBJECTS)?;
     let mut bodies = transaction.open_table(BODIES)?;
     let mut tombstones = transaction.open_table(TOMBSTONES)?;
-    let path = command.path();
+    let (path, condition) = match command {
+        Command::Put {
+            path, condition, ..
+        }
+        | Command::Delete {
+            path, condition, ..
+        } => (path.as_str(), condition),
+        Command::RemoveTombstones { before } => {
+            drop((objects, bodies, tombstones));
+            remove_tombstones(transaction, *before)?;
+            return Ok(Outcome::TombstonesRemoved);
+        }
+    };
 
     let current = objects
         .get(path)?
         .map(|encoded| decode(encoded.value()))
         .transpose()?;
     let etag = current.as_ref().map(|record| record.metadata.etag.as_str());
-    if !command.condition().holds(etag) {
+    if !condition.holds(etag) {
         return Ok(Outcome::ConditionFailed);
     }
 
@@ -402,13 +495,17 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
             })?;
             objects.insert(path, encoded.as_slice())?;
             bodies.insert(path, body.as_ref())?;
-            tombstones.remove(path)?;
+            if let Some(deletion) = tombstones.remove(path)? {
+                transaction
+                    .open_table(DELETIONS)?
+                    .remove(deletion.value())?;
+            }
             Ok(match current {
                 None => Outcome::Created,
                 Some(_) => Outcome::Replaced,
             })
         }
-        Command::Delete { .. } => {
+        Command::Delete { time, .. } => {
             if current.is_none() {
                 return Ok(Outcome::NotFound);
             }
@@ -416,9 +513,57 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
             objects.remove(path)?;
             bodies.remove(path)?;
             tombstones.insert(path, revision)?;
+            transaction
+                .open_table(DELETIONS)?
+                .insert(revision, (*time, path))?;
             Ok(Outcome::Deleted)
         }
+        Command::RemoveTombstones { .. } => unreachable!("was carried out above"),
     }
+}
+
+fn remove_tombstones(transaction: &WriteTransaction, before: u64) -> anyhow::Result<()> {
+    let mut deletions = transaction.open_table(DELETIONS)?;
+    let mut tombstones = transaction.open_table(TOMBSTONES)?;
+    let mut changes = transaction.open_table(CHANGES)?;
+    let mut horizons = transaction.open_table(HORIZONS)?;
+    let mut collections = BTreeSet::new();
+    for _ in 0..TOMBSTONES_AT_ONCE {
+        let Some((revision, path)) = deletions
+            .first()?
+            .filter(|(_, deletion)| deletion.value().0 < before)
+            .map(|(revision, deletion)| (revision.value(), deletion.value().1.to_owned()))
+        else {
+            break;
+        };
+        deletions.remove(revision)?;
+        tombstones.remove(path.as_str())?;
+        let collection = collection_of(&path);
+        changes.remove((collection, revision))?;
+        horizons.insert(collection, revision)?;
+        collections.insert(collection.to_owned());
+    }
+    // Nothing is left of collections that have become empty. Otherwise their names would add
+    // up instead of the tombstones.
+    for collection in &collections {
+        let is_empty = changes.range(revisions(collection, 0))?.next().is_none();
+        if is_empty && collection != "/" {
+            horizons.remove(collection.as_str())?;
+            transaction.open_table(NUMBERS)?.insert(HAS_FORGOTTEN, 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// The last revision in a collection's feed, including tombstones that have been removed.
+fn last_revision(
+    changes: &impl ReadableTable<(&'static str, u64), &'static str>,
+    collection: &str,
+    horizon: u64,
+) -> anyhow::Result<u64> {
+    let last = changes.range(revisions(collection, 0))?.next_back();
+    let last = last.transpose()?.map_or(0, |(key, _)| key.value().1);
+    Ok(last.max(horizon))
 }
 
 /// Moves a path to the end of its collection's feed, and returns its new revision.
@@ -436,6 +581,14 @@ fn record_change(
     let collection = collection_of(path);
     if let Some(previous) = previous {
         changes.remove((collection, previous))?;
+    } else if numbers.get(HAS_FORGOTTEN)?.is_some() {
+        // There may have been a collection with this name, whose readers have missed how it
+        // ended. They can be recognized by having read something from before now.
+        let mut horizons = transaction.open_table(HORIZONS)?;
+        let is_new = changes.range(revisions(collection, 0))?.next().is_none();
+        if is_new && horizons.get(collection)?.is_none() {
+            horizons.insert(collection, latest)?;
+        }
     }
     changes.insert((collection, revision), path)?;
     Ok(revision)
@@ -468,6 +621,7 @@ mod tests {
         Command::Delete {
             path: path.to_owned(),
             condition,
+            time: 0,
         }
     }
 
@@ -478,7 +632,7 @@ mod tests {
     fn body(store: &Store, path: &str) -> Option<Bytes> {
         let (metadata, body) = store.get(path, |_| true).unwrap()?;
         let body = body.unwrap();
-        assert_eq!(metadata.length(), body.len() as u64);
+        assert_eq!(metadata.body.length, body.len() as u64);
         Some(body)
     }
 
@@ -516,13 +670,18 @@ mod tests {
         assert!(size < 20 * 1024 * 1024, "the file grew to {size} bytes");
     }
 
-    fn feed(store: &Store, collection: &str) -> Vec<Change> {
+    fn feed(store: &Store, collection: &str) -> (Vec<Change>, u64) {
         let mut feed: Vec<Change> = Vec::new();
+        let mut progress = Progress::default();
         loop {
-            let last = feed.last().map_or(0, |change| change.revision);
-            match store.next_change(collection, last, true).unwrap() {
-                Some(change) => feed.push(change),
-                None => return feed,
+            match store.next_change(collection, progress, true).unwrap() {
+                Next::Change(change, next) => {
+                    assert!(next.read > progress.read);
+                    feed.push(change);
+                    progress = next;
+                }
+                Next::Expired => panic!("a feed expired while nothing happened"),
+                Next::End(_) | Next::NotFound => return (feed, progress.read),
             }
         }
     }
@@ -657,15 +816,17 @@ mod tests {
                     .filter(|path| collection_of(path) == collection)
                     .map(|path| (path.clone(), expected_body(path)))
                     .collect();
-                let feed = feed(&store, collection);
-                let last = feed.last().map_or(0, |change| change.revision);
+                let (feed, last) = feed(&store, collection);
                 let actual: Vec<_> = feed
                     .into_iter()
                     .map(|change| (change.path, change.object.map(|(_, body)| body.unwrap())))
                     .collect();
                 prop_assert_eq!(&actual, &expected);
 
-                let listing = store.list(collection).unwrap();
+                let listing = store.list(collection).unwrap().unwrap_or(Listing {
+                    revision: 0,
+                    objects: BTreeMap::new(),
+                });
                 prop_assert_eq!(listing.revision, last);
                 let mut live: Vec<_> = expected
                     .into_iter()
@@ -678,5 +839,119 @@ mod tests {
             let bodies = transaction.open_table(BODIES).unwrap();
             prop_assert_eq!(bodies.len().unwrap(), model.len() as u64);
         }
+
+        /// However slowly a client reads, and whenever tombstones are removed, it either ends
+        /// up with exactly the objects that there are, or is told to begin again.
+        #[test]
+        fn readers_never_miss_a_deletion(
+            steps in prop::collection::vec((0..12u8, 0..4usize, 0..3usize, 0..30u64), 1..80)
+        ) {
+            const COLLECTION: &str = "/c/";
+            let directory = TempDir::new().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            let mut readers = vec![(BTreeSet::new(), Progress::default()); 3];
+            let mut expired = false;
+            let mut read = |store: &Store, (seen, progress): &mut (BTreeSet<String>, Progress)| {
+                match store.next_change(COLLECTION, *progress, true).unwrap() {
+                    Next::Change(change, next) => {
+                        // Like a client, which only remembers the link.
+                        *progress = Progress {
+                            read: next.read,
+                            begun: next.begun_ahead().unwrap_or_default(),
+                        };
+                        match change.object {
+                            Some(_) => seen.insert(change.path),
+                            None => seen.remove(&change.path),
+                        };
+                        true
+                    }
+                    Next::End(next) => {
+                        progress.read = next.read;
+                        progress.begun = next.begun_ahead().unwrap_or_default();
+                        false
+                    }
+                    Next::Expired => {
+                        expired = true;
+                        *progress = Progress::default();
+                        seen.clear();
+                        true
+                    }
+                    // Everything in it is gone.
+                    Next::NotFound => {
+                        *progress = Progress::default();
+                        seen.clear();
+                        false
+                    }
+                }
+            };
+            for (time, (action, path, reader, age)) in steps.into_iter().enumerate() {
+                let time = time as u64;
+                let path = format!("{COLLECTION}{path}");
+                match action {
+                    0..4 => {
+                        run(&store, put(&path, "", Condition::default()));
+                    }
+                    4..7 => {
+                        let condition = Condition::default();
+                        run(&store, Command::Delete { path, condition, time });
+                    }
+                    7 => {
+                        let before = time.saturating_sub(age / 3);
+                        run(&store, Command::RemoveTombstones { before });
+                        prop_assert!(!store.has_tombstone_before(before).unwrap());
+                    }
+                    8 => {
+                        // Begins from a listing.
+                        let listing = store.list(COLLECTION).unwrap();
+                        readers[reader] = listing.map_or_else(Default::default, |listing| {
+                            let progress = Progress { read: listing.revision, begun: 0 };
+                            (listing.objects.into_values().collect(), progress)
+                        });
+                    }
+                    _ => {
+                        read(&store, &mut readers[reader]);
+                    }
+                }
+            }
+            let listing = store.list(COLLECTION).unwrap();
+            let objects: BTreeSet<String> =
+                listing.map_or_else(BTreeSet::new, |listing| listing.objects.into_values().collect());
+            for reader in &mut readers {
+                let mut steps = 0;
+                while read(&store, reader) {
+                    steps += 1;
+                    prop_assert!(steps < 100, "the reader never gets to the end");
+                }
+                prop_assert_eq!(&reader.0, &objects);
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_left_of_empty_collections() {
+        let directory = TempDir::new().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        for number in 0..2500 {
+            let path = format!("/{number}/a");
+            run(&store, put(&path, "", Condition::default()));
+            run(&store, delete(&path, Condition::default()));
+        }
+        let mut rounds = 0;
+        while store.has_tombstone_before(1).unwrap() {
+            run(&store, Command::RemoveTombstones { before: 1 });
+            rounds += 1;
+        }
+        assert_eq!(rounds, 3);
+        let transaction = store.database.begin_read().unwrap();
+        assert!(transaction.open_table(CHANGES).unwrap().is_empty().unwrap());
+        assert!(
+            transaction
+                .open_table(HORIZONS)
+                .unwrap()
+                .is_empty()
+                .unwrap()
+        );
+        let tombstones = transaction.open_table(TOMBSTONES).unwrap();
+        assert!(tombstones.is_empty().unwrap());
     }
 }
