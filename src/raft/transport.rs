@@ -10,10 +10,17 @@ use tokio::net::TcpListener;
 
 pub type Connector = HttpConnector;
 
+/// How long data can be on its way before the connection counts as broken.
+#[cfg(target_os = "linux")]
+const UNACKNOWLEDGED: Duration = Duration::from_secs(10);
+
 pub fn connector(timeout: Duration) -> Connector {
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
     connector.set_connect_timeout(Some(timeout));
+    // Notices that nothing arrives anymore, also in the middle of something large.
+    #[cfg(target_os = "linux")]
+    connector.set_tcp_user_timeout(Some(UNACKNOWLEDGED));
     connector
 }
 

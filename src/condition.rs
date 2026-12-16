@@ -1,16 +1,31 @@
-//! `If-Match` and `If-None-Match`.
+//! `If-Match`, `If-None-Match`, `If-Unmodified-Since` and `If-Modified-Since`.
 
 use axum::http::HeaderMap;
-use axum::http::header::{HeaderName, IF_MATCH, IF_NONE_MATCH};
+use axum::http::header::{
+    HeaderName, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_UNMODIFIED_SINCE,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::object::version_of;
+use crate::store::to_millis;
 
 /// What must be true of the stored object for a request to go ahead.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
     pub if_match: Option<Tags>,
     pub if_none_match: Option<Tags>,
+    /// In seconds since 1970, because the headers have no fractions.
+    pub if_unmodified_since: Option<u64>,
+    /// Only for reading.
+    pub if_modified_since: Option<u64>,
+}
+
+/// What conditions look at.
+#[derive(Debug, Clone, Copy)]
+pub struct Version<'a> {
+    pub etag: &'a str,
+    /// In whole seconds since 1970, which is what clients are told.
+    pub modified: u64,
 }
 
 /// The value of one of the headers.
@@ -38,44 +53,67 @@ impl Condition {
         Ok(Self {
             if_match: tags(headers, IF_MATCH)?,
             if_none_match: tags(headers, IF_NONE_MATCH)?,
+            if_unmodified_since: date(headers, IF_UNMODIFIED_SINCE)?,
+            // Ignoring this one does no harm: the client gets the whole object. HTTP demands it.
+            if_modified_since: date(headers, IF_MODIFIED_SINCE).unwrap_or_default(),
         })
     }
 
-    /// Whether `If-Match` holds, given the ETag of the object if there is one.
-    pub fn match_holds(&self, etag: Option<&str>) -> bool {
-        match (&self.if_match, etag) {
-            (None, _) => true,
+    /// Whether `If-Match` holds, given the object if there is one. Without `If-Match`,
+    /// `If-Unmodified-Since` counts.
+    pub fn match_holds(&self, current: Option<Version>) -> bool {
+        match (&self.if_match, current) {
+            (None, Some(version)) => self
+                .if_unmodified_since
+                .is_none_or(|date| version.modified <= date),
+            (None, None) => true,
             (Some(_), None) => false,
             (Some(Tags::Any), Some(_)) => true,
             // Strong comparison: weak tags never match.
             // It doesn't matter with which compression the client has seen the object.
-            (Some(Tags::List(tags)), Some(etag)) => tags
+            (Some(Tags::List(tags)), Some(version)) => tags
                 .iter()
-                .any(|tag| !tag.weak && version_of(&tag.value) == version_of(etag)),
+                .any(|tag| !tag.weak && version_of(&tag.value) == version_of(version.etag)),
         }
     }
 
-    /// Whether `If-None-Match` holds, given the ETag of the object if there is one.
-    pub fn none_match_holds(&self, etag: Option<&str>) -> bool {
-        match (&self.if_none_match, etag) {
-            (None, _) | (_, None) => true,
+    /// Whether the client needs an object that it wants to read. Without `If-None-Match`,
+    /// `If-Modified-Since` counts.
+    pub fn is_news(&self, current: Option<Version>) -> bool {
+        match (&self.if_none_match, current) {
+            (_, None) => true,
+            (None, Some(version)) => self
+                .if_modified_since
+                .is_none_or(|date| version.modified > date),
             (Some(Tags::Any), Some(_)) => false,
-            (Some(Tags::List(tags)), Some(etag)) => tags.iter().all(|tag| tag.value != etag),
+            (Some(Tags::List(tags)), Some(version)) => {
+                tags.iter().all(|tag| tag.value != version.etag)
+            }
         }
     }
 
     /// Whether a change can go ahead. Unlike for reading, the compression makes no difference.
-    pub fn holds(&self, etag: Option<&str>) -> bool {
-        let is_same = |tags: &[Tag], etag: &str| {
-            tags.iter()
-                .any(|tag| version_of(&tag.value) == version_of(etag))
-        };
-        self.match_holds(etag)
-            && match (&self.if_none_match, etag) {
-                (Some(Tags::List(tags)), Some(etag)) => !is_same(tags, etag),
-                _ => self.none_match_holds(etag),
+    pub fn holds(&self, current: Option<Version>) -> bool {
+        self.match_holds(current)
+            && match (&self.if_none_match, current) {
+                (None, _) | (_, None) => true,
+                (Some(Tags::Any), Some(_)) => false,
+                (Some(Tags::List(tags)), Some(version)) => tags
+                    .iter()
+                    .all(|tag| version_of(&tag.value) != version_of(version.etag)),
             }
     }
+}
+
+fn date(headers: &HeaderMap, name: HeaderName) -> Result<Option<u64>, Malformed> {
+    let mut lines = headers.get_all(&name).iter();
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    let date = line.to_str().ok().filter(|_| lines.next().is_none());
+    let date = date.and_then(|date| httpdate::parse_http_date(date.trim()).ok());
+    date.map(|date| Some(to_millis(date) / 1000))
+        .ok_or(Malformed(name))
 }
 
 fn tags(headers: &HeaderMap, name: HeaderName) -> Result<Option<Tags>, Malformed> {
@@ -131,39 +169,86 @@ mod tests {
         Condition::from_headers(&headers)
     }
 
+    fn tag(etag: &str) -> Option<Version<'_>> {
+        Some(Version { etag, modified: 0 })
+    }
+
+    #[test]
+    fn etags_win_over_dates() {
+        let header = |name, value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(name, value.parse().unwrap());
+            headers
+        };
+        let version = |modified| {
+            Some(Version {
+                etag: r#""a""#,
+                modified,
+            })
+        };
+        // The three ways to write a date that HTTP allows.
+        for date in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            let mut headers = header(IF_UNMODIFIED_SINCE, date);
+            let condition = Condition::from_headers(&headers).unwrap();
+            assert!(condition.holds(version(784_111_777)), "{date}");
+            assert!(!condition.holds(version(784_111_778)), "{date}");
+            assert!(condition.holds(None));
+            headers.insert(IF_MATCH, r#""a""#.parse().unwrap());
+            let condition = Condition::from_headers(&headers).unwrap();
+            assert!(condition.holds(version(784_111_778)), "{date}");
+
+            let mut headers = header(IF_MODIFIED_SINCE, date);
+            let condition = Condition::from_headers(&headers).unwrap();
+            assert!(!condition.is_news(version(784_111_777)), "{date}");
+            assert!(condition.is_news(version(784_111_778)), "{date}");
+            assert!(condition.holds(version(0)), "it is only for reading");
+            headers.insert(IF_NONE_MATCH, r#""b""#.parse().unwrap());
+            let condition = Condition::from_headers(&headers).unwrap();
+            assert!(condition.is_news(version(784_111_777)), "{date}");
+        }
+        let result = Condition::from_headers(&header(IF_UNMODIFIED_SINCE, "yesterday"));
+        assert_eq!(result, Err(Malformed(IF_UNMODIFIED_SINCE)));
+        let result = Condition::from_headers(&header(IF_MODIFIED_SINCE, "yesterday"));
+        assert_eq!(result, Ok(Condition::default()));
+    }
+
     #[test]
     fn no_headers_always_hold() {
         let condition = if_match(&[]).unwrap();
         assert!(condition.holds(None));
-        assert!(condition.holds(Some("\"a\"")));
+        assert!(condition.holds(tag("\"a\"")));
     }
 
     #[test]
     fn tags_may_contain_commas() {
         let condition = if_match(&[r#""a,b" , "c""#]).unwrap();
-        assert!(condition.holds(Some(r#""a,b""#)));
-        assert!(condition.holds(Some(r#""c""#)));
-        assert!(!condition.holds(Some(r#""a""#)));
+        assert!(condition.holds(tag(r#""a,b""#)));
+        assert!(condition.holds(tag(r#""c""#)));
+        assert!(!condition.holds(tag(r#""a""#)));
     }
 
     #[test]
     fn repeated_headers_are_one_list() {
         let condition = if_match(&[r#""a""#, r#""b""#]).unwrap();
-        assert!(condition.holds(Some(r#""a""#)));
-        assert!(condition.holds(Some(r#""b""#)));
+        assert!(condition.holds(tag(r#""a""#)));
+        assert!(condition.holds(tag(r#""b""#)));
     }
 
     #[test]
     fn writes_ignore_the_compression() {
         let condition = if_match(&[r#""a-gzip""#]).unwrap();
-        assert!(condition.holds(Some(r#""a""#)));
-        assert!(!condition.holds(Some(r#""b""#)));
+        assert!(condition.holds(tag(r#""a""#)));
+        assert!(!condition.holds(tag(r#""b""#)));
         let mut headers = HeaderMap::new();
         headers.insert(IF_NONE_MATCH, r#""a-br""#.parse().unwrap());
         let condition = Condition::from_headers(&headers).unwrap();
-        assert!(!condition.holds(Some(r#""a""#)));
+        assert!(!condition.holds(tag(r#""a""#)));
         // But a cache that has it as Brotli may need it without.
-        assert!(condition.none_match_holds(Some(r#""a""#)));
+        assert!(condition.is_news(tag(r#""a""#)));
     }
 
     #[test]

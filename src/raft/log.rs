@@ -24,6 +24,7 @@ use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
 use super::{Member, Types};
+use crate::disk;
 
 type Entry = EntryOf<Types>;
 type LogId = LogIdOf<Types>;
@@ -92,9 +93,7 @@ type Change = Box<dyn FnOnce(&WriteTransaction) -> anyhow::Result<Size> + Send>;
 impl Log {
     pub fn open(directory: &Path) -> anyhow::Result<Self> {
         let file = directory.join("log.redb");
-        let database = Database::builder()
-            .set_cache_size(CACHE_SIZE)
-            .create(&file)
+        let database = disk::open(&file, CACHE_SIZE)
             .with_context(|| format!("can't open the log {}", file.display()))?;
         File::open(directory)?.sync_all()?;
 

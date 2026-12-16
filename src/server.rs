@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::io::{self, Read};
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -23,15 +24,18 @@ use tokio::time::{Instant, sleep, timeout_at};
 use uuid::Uuid;
 
 use crate::coding::{self, Accepted, Coding, Invalid};
-use crate::condition::{Condition, Malformed, Tags};
+use crate::condition::{Condition, Malformed, Tags, Version};
 use crate::config::Config;
+use crate::digest::{Expected, Problem, Wanted};
 use crate::object::{Metadata, StoredHeaders};
 use crate::raft::{self, Node};
-use crate::store::{Change, Command, Next, Outcome, Progress, Store, to_millis};
-use crate::target::{Target, to_url};
+use crate::store::{Change, Command, Expiring, Next, Outcome, Progress, Store, to_millis};
+use crate::target::{Target, decode, encode, to_url};
 use crate::upload::{self, Uploads};
 
 const REVISION: HeaderName = HeaderName::from_static("revision");
+const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
+const LONGEST_IDEMPOTENCY_KEY: usize = 255;
 const TOMBSTONE: HeaderName = HeaderName::from_static("tombstone");
 /// Tells caches that the answer depends on what the client accepts.
 const VARIES: HeaderValue = HeaderValue::from_static("Accept-Encoding");
@@ -41,11 +45,16 @@ const LONG_POLL: HeaderName = HeaderName::from_static("long-poll");
 /// break connections that are silent for a minute.
 const LONGEST_WAIT: Duration = Duration::from_secs(50);
 
+/// How many objects a listing has, unless the client asks for fewer or more.
+const USUAL_PAGE: usize = 1000;
+const LARGEST_PAGE: usize = 10_000;
+
 /// A server that has opened its data and claimed its port, but isn't serving yet.
 pub struct Server {
     listener: TcpListener,
     app: Arc<App>,
-    keep_tombstones: Option<Duration>,
+    /// What is removed after some time.
+    expiring: [(Expiring, Option<Duration>); 2],
 }
 
 struct App {
@@ -63,7 +72,7 @@ impl Server {
             .with_context(|| format!("can't listen on {}", config.listen))?;
         let data_dir = config.data_dir.clone();
         let store = spawn_blocking(move || {
-            std::fs::create_dir_all(&data_dir)
+            create_directory(&data_dir)
                 .with_context(|| format!("can't create data directory {}", data_dir.display()))?;
             Store::open(&data_dir)
         })
@@ -78,7 +87,10 @@ impl Server {
                 uploads: Uploads::new(config.max_object_size),
                 stopping: watch::Sender::new(false),
             }),
-            keep_tombstones: config.keep_tombstones.0,
+            expiring: [
+                (Expiring::Tombstones, config.keep_tombstones.0),
+                (Expiring::IdempotencyKeys, config.keep_idempotency_keys.0),
+            ],
         })
     }
 
@@ -99,7 +111,11 @@ impl Server {
             .fallback(handle)
             .with_state(Arc::clone(&self.app));
         let app = Arc::clone(&self.app);
-        let removing = remove_tombstones(Arc::clone(&app), self.keep_tombstones);
+        let removing = self.expiring.map(|(what, keep)| {
+            let app = Arc::clone(&app);
+            async move { tokio::join!(expire(app, what, keep)) }
+        });
+        let removing = futures_util::future::join_all(removing);
         let serving = axum::serve(self.listener, router)
             .with_graceful_shutdown(async move {
                 shutdown.await;
@@ -113,14 +129,32 @@ impl Server {
             }
             // It can't recover by itself, so leave it to whoever starts the server.
             failure = self.app.node.failure() => Err(failure),
-            () = removing => unreachable!("goes on forever"),
+            _ = removing => unreachable!("goes on forever"),
         }
     }
 }
 
-/// Removes tombstones when they are old enough. The server that leads does it for all, so its
+/// Creates a directory, and the ones above it, so that they are still there after a power failure.
+fn create_directory(directory: &Path) -> std::io::Result<()> {
+    if directory.is_dir() {
+        return Ok(());
+    }
+    let parent = match directory.parent() {
+        Some(parent) if parent != Path::new("") => parent,
+        _ => Path::new("."),
+    };
+    create_directory(parent)?;
+    match std::fs::create_dir(directory) {
+        // Somebody else may have been faster.
+        Err(error) if !directory.is_dir() => return Err(error),
+        _ => {}
+    }
+    std::fs::File::open(parent)?.sync_all()
+}
+
+/// Removes things when they are old enough. The server that leads does it for all, so its
 /// setting is the one that counts.
-async fn remove_tombstones(app: Arc<App>, keep: Option<Duration>) {
+async fn expire(app: Arc<App>, what: Expiring, keep: Option<Duration>) {
     let Some(keep) = keep else {
         return std::future::pending().await;
     };
@@ -130,11 +164,11 @@ async fn remove_tombstones(app: Arc<App>, keep: Option<Duration>) {
         while app.node.is_leading() {
             let before = to_millis(SystemTime::now()).saturating_sub(keep.as_millis() as u64);
             let store = Arc::clone(&app.store);
-            let found = spawn_blocking(move || store.has_tombstone_before(before)).await;
+            let found = spawn_blocking(move || store.has_expired(what, before)).await;
             if !matches!(found, Ok(Ok(true))) {
                 break;
             }
-            let command = Command::RemoveTombstones { before };
+            let command = Command::Expire { what, before };
             if app.node.submit(command).await.is_err() {
                 break;
             }
@@ -197,7 +231,7 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Result<Respons
         Target::Collection(path) => match *request.method() {
             Method::GET | Method::HEAD => match query(&request)? {
                 Query::Feed(progress) => app.feed(path, progress, request).await,
-                Query::List => app.list(path).await,
+                Query::List(page) => app.list(path, page).await,
             },
             Method::POST => app.post(path, request).await,
             _ => Ok(method_not_allowed("GET, HEAD, POST")),
@@ -217,54 +251,82 @@ fn method_not_allowed(allowed: &'static str) -> Response {
 /// What to return about a collection. Unknown parameters are ignored.
 enum Query {
     Feed(Progress),
-    List,
+    List(Page),
+}
+
+/// Which part of a listing to return.
+struct Page {
+    /// The name of the last object on the page before.
+    after: Option<String>,
+    limit: usize,
+    /// The revision of the first page.
+    begun: Option<u64>,
 }
 
 fn query(request: &Request) -> Result<Query, Error> {
     let mut progress = Progress::default();
-    let number = |value: &str| {
-        value.parse().map_err(|_| {
-            Error::Refused(
-                StatusCode::BAD_REQUEST,
-                "lastRevision and begun must be numbers".to_owned(),
-            )
-        })
+    let mut is_list = false;
+    let mut page = Page {
+        after: None,
+        limit: USUAL_PAGE,
+        begun: None,
     };
     for parameter in request.uri().query().unwrap_or_default().split('&') {
-        match parameter.split_once('=').unwrap_or((parameter, "")) {
-            ("list", _) => return Ok(Query::List),
-            ("lastRevision", value) => progress.read = number(value)?,
-            ("begun", value) => progress.begun = number(value)?,
+        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        let number = || {
+            value.parse::<u64>().map_err(|_| {
+                Error::Refused(
+                    StatusCode::BAD_REQUEST,
+                    "lastRevision, begun and limit must be numbers".to_owned(),
+                )
+            })
+        };
+        match name {
+            "list" => is_list = true,
+            "after" => page.after = Some(decode(value)),
+            "limit" => page.limit = number()?.clamp(0, LARGEST_PAGE as u64) as usize,
+            "lastRevision" => progress.read = number()?,
+            "begun" => {
+                progress.begun = number()?;
+                page.begun = Some(progress.begun);
+            }
             _ => {}
         }
     }
-    Ok(Query::Feed(progress))
+    if !is_list {
+        return Ok(Query::Feed(progress));
+    }
+    if page.limit == 0 {
+        return Err(Error::Refused(
+            StatusCode::BAD_REQUEST,
+            "limit must be at least 1".to_owned(),
+        ));
+    }
+    Ok(Query::List(page))
 }
 
 impl App {
     async fn get(&self, path: String, request: Request) -> Result<Response, Error> {
         let condition = condition(request.headers())?;
-        let with_body = request.method() == Method::GET;
-        let accepted = Accepted::from_headers(request.headers());
+        let wishes = Wishes::of(&request);
         self.node.catch_up().await.map_err(consensus)?;
         let store = Arc::clone(&self.store);
 
-        let (status, coding, metadata, body) = spawn_blocking(move || {
+        let (status, wishes, metadata, body) = spawn_blocking(move || {
             let mut status = StatusCode::OK;
             let found = store.get(&path, |metadata| {
-                let etag = choose(accepted.as_ref(), metadata).map(|c| metadata.etag_with(c));
-                if !condition.match_holds(Some(&metadata.etag)) {
+                let version = metadata.version();
+                let etag = wishes.choose(metadata).map(|c| metadata.etag_with(c));
+                let chosen = etag.as_deref().map(|etag| Version { etag, ..version });
+                if !condition.match_holds(Some(version)) {
                     status = StatusCode::PRECONDITION_FAILED;
-                } else if !condition.none_match_holds(etag.as_deref()) {
+                } else if !condition.is_news(chosen) {
                     status = StatusCode::NOT_MODIFIED;
                 }
-                with_body && status == StatusCode::OK
+                wishes.need_body() && status == StatusCode::OK
             })?;
             match found {
-                Some((metadata, body)) => {
-                    let coding = choose(accepted.as_ref(), &metadata);
-                    Ok((status, coding, metadata, body))
-                }
+                Some((metadata, body)) => Ok((status, wishes, metadata, body)),
                 None => Err(Error::refused(StatusCode::NOT_FOUND)),
             }
         })
@@ -273,36 +335,47 @@ impl App {
         if status == StatusCode::PRECONDITION_FAILED {
             return Err(Error::refused(status));
         }
-        object_response(status, coding, metadata, body).await
+        object_response(status, &wishes, metadata, body).await
     }
 
     async fn put(&self, path: String, request: Request) -> Result<Response, Error> {
         let condition = condition(request.headers())?;
-        self.store_body(path, condition, request).await
+        let (outcome, etag) = self.store_body(path, condition, None, request).await?;
+        Ok((status(&outcome)?, [(ETAG, etag)]).into_response())
     }
 
     /// Adds an object with a generated name to a collection.
     async fn post(&self, collection: String, request: Request) -> Result<Response, Error> {
         // Names start with the time, so that a listing is roughly in order of creation.
-        let path = format!("{collection}{}", Uuid::now_v7());
+        let mut path = format!("{collection}{}", Uuid::now_v7());
         let only_if_new = Condition {
-            if_match: None,
             if_none_match: Some(Tags::Any),
+            ..Condition::default()
         };
+        let key = idempotency_key(request.headers())?;
+        let (outcome, etag) = self
+            .store_body(path.clone(), only_if_new, key, request)
+            .await?;
+        let status = status(&outcome)?;
+        if let Outcome::Repeated { path: first } = outcome {
+            path = first;
+        }
         let url = to_url(&path);
-        let mut response = self.store_body(path, only_if_new, request).await?;
+        let mut response = (status, [(ETAG, etag)]).into_response();
         let headers = response.headers_mut();
         headers.insert(LINK, link(&url, "canonical")?);
         headers.insert(LOCATION, url.parse()?);
         Ok(response)
     }
 
+    /// Returns the outcome and the ETag.
     async fn store_body(
         &self,
         path: String,
         condition: Condition,
+        idempotency_key: Option<String>,
         request: Request,
-    ) -> Result<Response, Error> {
+    ) -> Result<(Outcome, String), Error> {
         if request.headers().contains_key(CONTENT_RANGE) {
             // Storing a part as if it were the whole object would lose data.
             return Err(Error::Refused(
@@ -310,6 +383,15 @@ impl App {
                 "Partial PUT is not supported".to_owned(),
             ));
         }
+        let expected = Expected::from_headers(request.headers()).map_err(|problem| {
+            let reason = match problem {
+                Problem::Malformed(name) => format!("Malformed {name} header"),
+                Problem::Unsupported(name) => {
+                    format!("{name} has neither sha-256 nor sha-512, which are supported")
+                }
+            };
+            Error::Refused(StatusCode::BAD_REQUEST, reason)
+        })?;
         let headers = StoredHeaders {
             content_type: stored_header(request.headers(), CONTENT_TYPE),
             content_encoding: stored_header(request.headers(), CONTENT_ENCODING),
@@ -324,10 +406,16 @@ impl App {
         let modified = SystemTime::now();
         let limit = self.uploads.max_size();
         let (upload, prepared) = spawn_blocking(move || {
+            if !expected.matches(&upload.bytes) {
+                return Err(Error::Refused(
+                    StatusCode::BAD_REQUEST,
+                    "The body doesn't match its checksum".to_owned(),
+                ));
+            }
             let prepared = Metadata::prepare(headers, upload.bytes.clone(), modified, limit);
-            (upload, prepared)
+            Ok((upload, prepared))
         })
-        .await?;
+        .await??;
         let (metadata, body) = prepared.map_err(|problem| match problem {
             Invalid::TooLarge => Error::refused(StatusCode::PAYLOAD_TOO_LARGE),
             Invalid::Broken => Error::Refused(
@@ -341,6 +429,7 @@ impl App {
             metadata,
             body,
             condition,
+            idempotency_key,
         };
         // A task of its own, because the change also continues if the client goes away,
         // and the body has to count towards the memory limit until it's done.
@@ -353,7 +442,7 @@ impl App {
         .await?
         .map_err(consensus)?;
 
-        Ok((status(outcome)?, [(ETAG, etag)]).into_response())
+        Ok((outcome, etag))
     }
 
     async fn delete(&self, path: String, request: Request) -> Result<Response, Error> {
@@ -364,7 +453,7 @@ impl App {
             time: 0, // The leader decides.
         };
         let outcome = self.node.submit(command).await.map_err(consensus)?;
-        Ok(status(outcome)?.into_response())
+        Ok(status(&outcome)?.into_response())
     }
 
     async fn feed(
@@ -373,16 +462,15 @@ impl App {
         progress: Progress,
         request: Request,
     ) -> Result<Response, Error> {
-        let with_body = request.method() == Method::GET;
+        let wishes = Wishes::of(&request);
         let wait = request
             .headers()
             .get(LONG_POLL)
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
         let wait = if wait { LONGEST_WAIT } else { Duration::ZERO };
-        let accepted = Accepted::from_headers(request.headers());
 
         let next = self
-            .wait_for_change(&collection, progress, with_body, wait)
+            .wait_for_change(&collection, progress, wishes.need_body(), wait)
             .await?;
         let url = to_url(&collection);
         let link_to = |progress: Progress| {
@@ -416,8 +504,7 @@ impl App {
             Next::Change(Change { path, object }, progress) => {
                 let mut response = match object {
                     Some((metadata, body)) => {
-                        let coding = choose(accepted.as_ref(), &metadata);
-                        object_response(StatusCode::OK, coding, metadata, body).await?
+                        object_response(StatusCode::OK, &wishes, metadata, body).await?
                     }
                     None => (StatusCode::NO_CONTENT, [(TOMBSTONE, path.clone())]).into_response(),
                 };
@@ -476,42 +563,75 @@ impl App {
         }
     }
 
-    async fn list(&self, collection: String) -> Result<Response, Error> {
+    async fn list(&self, collection: String, page: Page) -> Result<Response, Error> {
         self.node.catch_up().await.map_err(consensus)?;
         let store = Arc::clone(&self.store);
-        let next = to_url(&collection);
-        let listing = spawn_blocking(move || store.list(&collection)).await??;
+        let url = to_url(&collection);
+        let listing =
+            spawn_blocking(move || store.list(&collection, page.after.as_deref(), page.limit))
+                .await??;
         let listing = listing.ok_or_else(|| Error::refused(StatusCode::NOT_FOUND))?;
 
+        // Changes while the client reads one page after the other have to be followed too.
+        let begun = page.begun.unwrap_or(listing.revision);
+        let last = listing.objects.last_key_value();
+        let next = last.filter(|_| listing.has_more).map(|(name, _)| {
+            let (limit, after) = (page.limit, encode(name));
+            format!("{url}?list&limit={limit}&begun={begun}&after={after}")
+        });
         let mut response = axum::Json(listing.objects).into_response();
         let headers = response.headers_mut();
-        headers.insert(REVISION, listing.revision.into());
-        let next = format!("{next}?lastRevision={}", listing.revision);
-        headers.insert(LINK, link(&next, "next")?);
+        headers.insert(REVISION, begun.into());
+        let changes = format!("{url}?lastRevision={begun}");
+        headers.append(LINK, link(&changes, "monitor")?);
+        if let Some(next) = next {
+            headers.append(LINK, link(&next, "next")?);
+        }
         not_cached(&mut response);
         Ok(response)
     }
 }
 
-/// Chooses the compression for an object.
-fn choose(accepted: Option<&Accepted>, metadata: &Metadata) -> Option<Coding> {
-    let header = metadata.headers.content_encoding.as_deref();
-    coding::choose(
-        accepted,
-        metadata.uploaded_coding(),
-        header,
-        metadata.body.coding,
-    )
+/// What a client would like the answer to be like.
+struct Wishes {
+    with_body: bool,
+    accepted: Option<Accepted>,
+    digests: Wanted,
 }
 
-/// Returns an object with a compression. There is none if the client refuses all we have.
+impl Wishes {
+    fn of(request: &Request) -> Self {
+        Self {
+            with_body: request.method() == Method::GET,
+            accepted: Accepted::from_headers(request.headers()),
+            digests: Wanted::from_headers(request.headers()),
+        }
+    }
+
+    fn need_body(&self) -> bool {
+        self.with_body || !self.digests.is_empty()
+    }
+
+    /// Chooses the compression for an object.
+    fn choose(&self, metadata: &Metadata) -> Option<Coding> {
+        let header = metadata.headers.content_encoding.as_deref();
+        coding::choose(
+            self.accepted.as_ref(),
+            metadata.uploaded_coding(),
+            header,
+            metadata.body.coding,
+        )
+    }
+}
+
+/// Returns an object in the way that the client would like it.
 async fn object_response(
     status: StatusCode,
-    coding: Option<Coding>,
+    wishes: &Wishes,
     metadata: Metadata,
     body: Option<Bytes>,
 ) -> Result<Response, Error> {
-    let Some(coding) = coding else {
+    let Some(coding) = wishes.choose(&metadata) else {
         let mut response = Error::Refused(
             StatusCode::NOT_ACCEPTABLE,
             "The object isn't available in an encoding that Accept-Encoding allows".to_owned(),
@@ -520,6 +640,17 @@ async fn object_response(
         response.headers_mut().insert(VARY, VARIES);
         return Ok(response);
     };
+    let stored = metadata.body.coding;
+    let digests = match &body {
+        Some(body) if !wishes.digests.is_empty() => {
+            let (body, wanted) = (body.clone(), wishes.digests.clone());
+            // Converts the body once more, because the checksum is sent first.
+            let convert = move || coding::convert(body.clone(), stored, coding);
+            spawn_blocking(move || wanted.answer(convert)).await??
+        }
+        _ => Vec::new(),
+    };
+    let body = body.filter(|_| wishes.with_body);
     let mut length = metadata.length_with(coding);
     let body = match body {
         None => Body::empty(),
@@ -545,6 +676,9 @@ async fn object_response(
         LAST_MODIFIED,
         httpdate::fmt_http_date(metadata.modified()).parse()?,
     );
+    for (name, value) in digests {
+        headers.insert(name, value.parse()?);
+    }
     if status == StatusCode::OK {
         if let Some(length) = length {
             headers.insert(CONTENT_LENGTH, length.into());
@@ -612,11 +746,16 @@ fn not_cached(response: &mut Response) {
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-fn status(outcome: Outcome) -> Result<StatusCode, Error> {
+fn status(outcome: &Outcome) -> Result<StatusCode, Error> {
     match outcome {
-        Outcome::Created => Ok(StatusCode::CREATED),
+        // A repeated request gets the same answer as the first one.
+        Outcome::Created | Outcome::Repeated { .. } => Ok(StatusCode::CREATED),
+        Outcome::KeyReused => Err(Error::Refused(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Another request has used this Idempotency-Key".to_owned(),
+        )),
         Outcome::Replaced | Outcome::Deleted => Ok(StatusCode::NO_CONTENT),
-        Outcome::Nothing | Outcome::TombstonesRemoved => {
+        Outcome::Nothing | Outcome::Expired => {
             Err(anyhow::anyhow!("a command had no outcome").into())
         }
         Outcome::NotFound => Err(Error::refused(StatusCode::NOT_FOUND)),
@@ -628,6 +767,23 @@ fn condition(headers: &HeaderMap) -> Result<Condition, Error> {
     Condition::from_headers(headers).map_err(|Malformed(name)| {
         Error::Refused(StatusCode::BAD_REQUEST, format!("Malformed {name} header"))
     })
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, Error> {
+    let mut lines = headers.get_all(IDEMPOTENCY_KEY).iter();
+    let Some(key) = lines.next() else {
+        return Ok(None);
+    };
+    let key = key.to_str().ok().filter(|key| {
+        !key.is_empty() && key.len() <= LONGEST_IDEMPOTENCY_KEY && lines.next().is_none()
+    });
+    match key {
+        Some(key) => Ok(Some(key.to_owned())),
+        None => Err(Error::Refused(
+            StatusCode::BAD_REQUEST,
+            format!("Idempotency-Key must have 1 to {LONGEST_IDEMPOTENCY_KEY} ASCII characters"),
+        )),
+    }
 }
 
 /// A header repeated on several lines means the same as one line with commas.

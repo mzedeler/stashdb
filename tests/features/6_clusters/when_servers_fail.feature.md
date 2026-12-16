@@ -12,7 +12,8 @@ that can't help says what happened to a change:
 | `504`  | The change may have been made, or not. Look at the object before trying again. |
 
 With [conditional writes](../3_conditional_requests/conditional_writes.feature.md), repeating a
-change is always safe: if it was made the first time, the second gets `412`.
+change is always safe: if it was made the first time, the second gets `412`. For `POST`, use an
+[`Idempotency-Key`](../4_collections/repeating_a_post.feature.md).
 
 ## Background:
 
@@ -69,6 +70,21 @@ The other server has passed the change on to the leader, which doesn't answer an
 * Then the status is 504
 * When I PUT `hello` to `/a`
 * Then the status is 201
+
+### Scenario: Repeating a POST doesn't create a second object
+
+* When I POST `hello` to `/a/` with headers:
+  | Header          | Value |
+  |-----------------|-------|
+  | Idempotency-Key | k1    |
+* And I remember the header `Location`
+* And the leader is killed
+* And I POST `hello` to `/a/` with headers:
+  | Header          | Value |
+  |-----------------|-------|
+  | Idempotency-Key | k1    |
+* Then the status is 201
+* And the header `Location` is the one I remember
 
 ### Scenario: Revisions keep growing
 

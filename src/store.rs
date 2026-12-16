@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::ops::RangeInclusive;
+use std::ops::{Bound, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::condition::Condition;
+use crate::disk;
 use crate::object::Metadata;
 use crate::snapshot::{Snapshot, replace};
 use crate::target::collection_of;
@@ -37,6 +38,13 @@ pub(crate) const DELETIONS: TableDefinition<u64, (u64, &str)> = TableDefinition:
 /// Collection to the latest revision of a tombstone that has been removed from it. Readers
 /// that haven't come this far may have missed a deletion.
 pub(crate) const HORIZONS: TableDefinition<&str, u64> = TableDefinition::new("horizons");
+/// Collection and `Idempotency-Key` to what the first request with them has created: its time
+/// in milliseconds, the path, and the ETag.
+pub(crate) const KEYS: TableDefinition<(&str, &str), (u64, &str, &str)> =
+    TableDefinition::new("idempotency keys");
+/// The same keys by time, for finding old ones.
+pub(crate) const KEY_TIMES: TableDefinition<(u64, &str, &str), ()> =
+    TableDefinition::new("idempotency key times");
 /// Single numbers, by name.
 pub(crate) const NUMBERS: TableDefinition<&str, u64> = TableDefinition::new("numbers");
 /// The revision of the latest change to anything.
@@ -45,7 +53,7 @@ const REVISION: &str = "revision";
 const HAS_FORGOTTEN: &str = "has forgotten";
 /// Which version of this layout the file uses.
 const FORMAT: &str = "format";
-const CURRENT_FORMAT: u64 = 5;
+const CURRENT_FORMAT: u64 = 6;
 /// Where in the Raft log the store is. Has at most one row.
 pub(crate) const POSITION: TableDefinition<(), &[u8]> = TableDefinition::new("position");
 /// Which log the store belongs to. Has at most one row, and isn't part of snapshots.
@@ -67,6 +75,8 @@ pub enum Command {
         metadata: Metadata,
         body: Bytes,
         condition: Condition,
+        /// The same key in the same collection only has an effect once.
+        idempotency_key: Option<String>,
     },
     Delete {
         path: String,
@@ -74,13 +84,20 @@ pub enum Command {
         /// In milliseconds, like all times in the store.
         time: u64,
     },
-    /// Removes some of the tombstones that are older than a time. Repeat it until there are
-    /// none left.
-    RemoveTombstones { before: u64 },
+    /// Removes some of the things that are older than a time. Repeat it until there are none
+    /// left.
+    Expire { what: Expiring, before: u64 },
 }
 
-/// How many tombstones one command removes. Other changes have to wait for it.
-const TOMBSTONES_AT_ONCE: usize = 1000;
+/// What is only kept for a certain time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Expiring {
+    Tombstones,
+    IdempotencyKeys,
+}
+
+/// How many things one command removes. Other changes have to wait for it.
+const EXPIRING_AT_ONCE: usize = 1000;
 
 pub fn to_millis(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
@@ -95,8 +112,8 @@ impl fmt::Display for Command {
                 write!(formatter, "PUT {path} ({} bytes)", body.len())
             }
             Command::Delete { path, .. } => write!(formatter, "DELETE {path}"),
-            Command::RemoveTombstones { before } => {
-                write!(formatter, "remove tombstones from before {before}")
+            Command::Expire { what, before } => {
+                write!(formatter, "remove {what:?} from before {before}")
             }
         }
     }
@@ -113,7 +130,7 @@ impl Command {
     pub fn size(&self) -> usize {
         match self {
             Command::Put { body, .. } => body.len(),
-            Command::Delete { .. } | Command::RemoveTombstones { .. } => 0,
+            Command::Delete { .. } | Command::Expire { .. } => 0,
         }
     }
 
@@ -123,19 +140,19 @@ impl Command {
         match self {
             Command::Put { metadata, .. } => metadata.set_modified(now),
             Command::Delete { time, .. } => *time = to_millis(now),
-            Command::RemoveTombstones { .. } => {}
+            Command::Expire { .. } => {}
         }
     }
 
     fn path(&self) -> Option<&str> {
         match self {
             Command::Put { path, .. } | Command::Delete { path, .. } => Some(path),
-            Command::RemoveTombstones { .. } => None,
+            Command::Expire { .. } => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Outcome {
     /// There was no command, only an entry that Raft needs for itself.
     Nothing,
@@ -144,7 +161,13 @@ pub enum Outcome {
     Deleted,
     NotFound,
     ConditionFailed,
-    TombstonesRemoved,
+    /// The same request has created this path before. Nothing was changed.
+    Repeated {
+        path: String,
+    },
+    /// Another request has used the idempotency key.
+    KeyReused,
+    Expired,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -196,6 +219,8 @@ pub struct Listing {
     pub revision: u64,
     /// Paths by name within the collection.
     pub objects: BTreeMap<String, String>,
+    /// Whether there are more objects after these.
+    pub has_more: bool,
 }
 
 pub struct Store {
@@ -207,9 +232,7 @@ impl Store {
     /// Opens the store in an existing directory, creating it if it's empty.
     pub fn open(directory: &Path) -> anyhow::Result<Self> {
         let file = directory.join("stashdb.redb");
-        let database = Database::builder()
-            .set_cache_size(CACHE_SIZE)
-            .create(&file)
+        let database = disk::open(&file, CACHE_SIZE)
             .with_context(|| format!("can't open the database {}", file.display()))?;
         // A new file can disappear in a power failure unless its directory is synced.
         File::open(directory)?.sync_all()?;
@@ -237,6 +260,8 @@ impl Store {
         transaction.open_table(TOMBSTONES)?;
         transaction.open_table(DELETIONS)?;
         transaction.open_table(HORIZONS)?;
+        transaction.open_table(KEYS)?;
+        transaction.open_table(KEY_TIMES)?;
         transaction.open_table(CHANGES)?;
         transaction.open_table(POSITION)?;
         transaction.open_table(LOG)?;
@@ -309,6 +334,8 @@ impl Store {
         replace(source, &target, TOMBSTONES)?;
         replace(source, &target, DELETIONS)?;
         replace(source, &target, HORIZONS)?;
+        replace(source, &target, KEYS)?;
+        replace(source, &target, KEY_TIMES)?;
         replace(source, &target, CHANGES)?;
         replace(source, &target, NUMBERS)?;
         replace(source, &target, POSITION)?;
@@ -369,14 +396,19 @@ impl Store {
         Ok(Next::Change(change, progress))
     }
 
-    /// Returns the objects in a collection, leaving out deleted ones, if it exists.
-    pub fn list(&self, collection: &str) -> anyhow::Result<Option<Listing>> {
+    /// Returns the objects in a collection in order of their names, if the collection exists.
+    /// Begins after a name, and stops after a number of objects.
+    pub fn list(
+        &self,
+        collection: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Option<Listing>> {
         let transaction = self.database.begin_read()?;
         if !exists(&transaction, collection)? {
             return Ok(None);
         }
         let changes = transaction.open_table(CHANGES)?;
-        let tombstones = transaction.open_table(TOMBSTONES)?;
         let horizons = transaction.open_table(HORIZONS)?;
         let horizon = horizons
             .get(collection)?
@@ -384,25 +416,49 @@ impl Store {
         let mut listing = Listing {
             revision: last_revision(&changes, collection, horizon)?,
             objects: BTreeMap::new(),
+            has_more: false,
         };
-        for entry in changes.range(revisions(collection, 0))? {
-            let (_, path) = entry?;
-            let path = path.value();
-            if tombstones.get(path)?.is_none() {
-                let name = path[collection.len()..].to_owned();
-                listing.objects.insert(name, path.to_owned());
+        let objects = transaction.open_table(OBJECTS)?;
+        let mut start = Bound::Excluded(format!("{collection}{}", after.unwrap_or_default()));
+        'search: loop {
+            let range: (Bound<&str>, Bound<&str>) =
+                (start.as_ref().map(String::as_str), Bound::Unbounded);
+            for entry in objects.range(range)? {
+                let (path, _) = entry?;
+                let path = path.value();
+                let Some(name) = path.strip_prefix(collection) else {
+                    break 'search;
+                };
+                if let Some((child, _)) = name.split_once('/') {
+                    // Jump over everything that is further down. `0` comes after `/`.
+                    start = Bound::Included(format!("{collection}{child}0"));
+                    continue 'search;
+                }
+                if listing.objects.len() == limit {
+                    listing.has_more = true;
+                    break 'search;
+                }
+                listing.objects.insert(name.to_owned(), path.to_owned());
             }
+            break;
         }
         Ok(Some(listing))
     }
 
-    /// Whether there is a tombstone from before a time.
-    pub fn has_tombstone_before(&self, time: u64) -> anyhow::Result<bool> {
+    /// Whether there is something from before a time.
+    pub fn has_expired(&self, what: Expiring, before: u64) -> anyhow::Result<bool> {
         let transaction = self.database.begin_read()?;
-        let deletions = transaction.open_table(DELETIONS)?;
-        Ok(deletions
-            .first()?
-            .is_some_and(|(_, deletion)| deletion.value().0 < time))
+        let oldest = match what {
+            Expiring::Tombstones => {
+                let deletions = transaction.open_table(DELETIONS)?;
+                deletions.first()?.map(|(_, deletion)| deletion.value().0)
+            }
+            Expiring::IdempotencyKeys => {
+                let times = transaction.open_table(KEY_TIMES)?;
+                times.first()?.map(|(key, _)| key.value().0)
+            }
+        };
+        Ok(oldest.is_some_and(|time| time < before))
     }
 
     fn begin(&self) -> anyhow::Result<WriteTransaction> {
@@ -466,19 +522,50 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
         | Command::Delete {
             path, condition, ..
         } => (path.as_str(), condition),
-        Command::RemoveTombstones { before } => {
+        Command::Expire { what, before } => {
             drop((objects, bodies, tombstones));
-            remove_tombstones(transaction, *before)?;
-            return Ok(Outcome::TombstonesRemoved);
+            match what {
+                Expiring::Tombstones => remove_tombstones(transaction, *before)?,
+                Expiring::IdempotencyKeys => remove_keys(transaction, *before)?,
+            }
+            return Ok(Outcome::Expired);
         }
     };
+    if let Command::Put {
+        metadata,
+        idempotency_key: Some(key),
+        ..
+    } = command
+    {
+        let collection = collection_of(path);
+        let mut keys = transaction.open_table(KEYS)?;
+        if let Some(first) = keys.get((collection, key.as_str()))? {
+            let (_, path, etag) = first.value();
+            // The ETag covers everything that is stored.
+            return Ok(if etag == metadata.etag {
+                Outcome::Repeated {
+                    path: path.to_owned(),
+                }
+            } else {
+                Outcome::KeyReused
+            });
+        }
+        let time = metadata.modified_millis();
+        keys.insert(
+            (collection, key.as_str()),
+            (time, path, metadata.etag.as_str()),
+        )?;
+        transaction
+            .open_table(KEY_TIMES)?
+            .insert((time, collection, key.as_str()), ())?;
+    }
 
     let current = objects
         .get(path)?
         .map(|encoded| decode(encoded.value()))
         .transpose()?;
-    let etag = current.as_ref().map(|record| record.metadata.etag.as_str());
-    if !condition.holds(etag) {
+    let version = current.as_ref().map(|record| record.metadata.version());
+    if !condition.holds(version) {
         return Ok(Outcome::ConditionFailed);
     }
 
@@ -489,10 +576,11 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
     match command {
         Command::Put { metadata, body, .. } => {
             let revision = record_change(transaction, path, previous)?;
-            let encoded = postcard::to_stdvec(&Record {
-                revision,
-                metadata: metadata.clone(),
-            })?;
+            let mut metadata = metadata.clone();
+            if let Some(current) = &current {
+                metadata.follow(&current.metadata);
+            }
+            let encoded = postcard::to_stdvec(&Record { revision, metadata })?;
             objects.insert(path, encoded.as_slice())?;
             bodies.insert(path, body.as_ref())?;
             if let Some(deletion) = tombstones.remove(path)? {
@@ -518,7 +606,7 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
                 .insert(revision, (*time, path))?;
             Ok(Outcome::Deleted)
         }
-        Command::RemoveTombstones { .. } => unreachable!("was carried out above"),
+        Command::Expire { .. } => unreachable!("was carried out above"),
     }
 }
 
@@ -528,7 +616,7 @@ fn remove_tombstones(transaction: &WriteTransaction, before: u64) -> anyhow::Res
     let mut changes = transaction.open_table(CHANGES)?;
     let mut horizons = transaction.open_table(HORIZONS)?;
     let mut collections = BTreeSet::new();
-    for _ in 0..TOMBSTONES_AT_ONCE {
+    for _ in 0..EXPIRING_AT_ONCE {
         let Some((revision, path)) = deletions
             .first()?
             .filter(|(_, deletion)| deletion.value().0 < before)
@@ -551,6 +639,18 @@ fn remove_tombstones(transaction: &WriteTransaction, before: u64) -> anyhow::Res
             horizons.remove(collection.as_str())?;
             transaction.open_table(NUMBERS)?.insert(HAS_FORGOTTEN, 1)?;
         }
+    }
+    Ok(())
+}
+
+fn remove_keys(transaction: &WriteTransaction, before: u64) -> anyhow::Result<()> {
+    let mut times = transaction.open_table(KEY_TIMES)?;
+    let mut keys = transaction.open_table(KEYS)?;
+    let old = times.extract_if(..(before, "", ""), |_, ()| true)?;
+    for entry in old.take(EXPIRING_AT_ONCE) {
+        let (entry, _) = entry?;
+        let (_, collection, key) = entry.value();
+        keys.remove((collection, key))?;
     }
     Ok(())
 }
@@ -600,11 +700,14 @@ mod tests {
     use std::time::SystemTime;
 
     use proptest::prelude::*;
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
     use redb::ReadableTableMetadata;
     use tempfile::TempDir;
 
     use super::*;
     use crate::condition::{Tag, Tags};
+    use crate::disk::simulation::Disk;
     use crate::object::StoredHeaders;
 
     fn put(path: &str, body: impl Into<Bytes>, condition: Condition) -> Command {
@@ -614,6 +717,7 @@ mod tests {
             metadata: Metadata::new(StoredHeaders::default(), &body, SystemTime::now()),
             body,
             condition,
+            idempotency_key: None,
         }
     }
 
@@ -626,7 +730,7 @@ mod tests {
     }
 
     fn run(store: &Store, command: Command) -> Outcome {
-        store.apply(&[command], b"").unwrap()[0]
+        store.apply(&[command], b"").unwrap().remove(0)
     }
 
     fn body(store: &Store, path: &str) -> Option<Bytes> {
@@ -683,6 +787,162 @@ mod tests {
                 Next::Expired => panic!("a feed expired while nothing happened"),
                 Next::End(_) | Next::NotFound => return (feed, progress.read),
             }
+        }
+    }
+
+    /// Reads a listing in small pages. A collection that doesn't exist is empty.
+    fn list(store: &Store, collection: &str) -> Listing {
+        let mut all = Listing {
+            revision: 0,
+            objects: BTreeMap::new(),
+            has_more: false,
+        };
+        let mut after = None;
+        while let Some(page) = store.list(collection, after.as_deref(), 2).unwrap() {
+            assert!(page.objects.len() == 2 || !page.has_more);
+            all.revision = page.revision;
+            after = page.objects.last_key_value().map(|(name, _)| name.clone());
+            for (name, path) in page.objects {
+                assert!(all.objects.insert(name, path).is_none(), "listed twice");
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        all
+    }
+
+    /// Names that sort before and after the slash, next to collections of the same name.
+    #[test]
+    fn pages_skip_what_is_further_down() {
+        let directory = TempDir::new().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        for path in [
+            "/b", "/c", "/c/a", "/c/a/x", "/c/a/y/z", "/c/a-b", "/c/a-b/x", "/c/a0", "/c/a%2Fb",
+            "/c/b/x", "/c/c", "/c//x", "/c0", "/d",
+        ] {
+            run(&store, put(path, "", Condition::default()));
+        }
+        let names: Vec<String> = list(&store, "/c/").objects.into_keys().collect();
+        assert_eq!(names, ["a", "a%2Fb", "a-b", "a0", "c"]);
+        let names: Vec<String> = list(&store, "/").objects.into_keys().collect();
+        assert_eq!(names, ["b", "c", "c0", "d"]);
+        // It doesn't matter whether the last object still exists.
+        let page = store.list("/c/", Some("a-"), 10).unwrap().unwrap();
+        assert_eq!(page.objects.len(), 3);
+    }
+
+    #[test]
+    fn an_idempotency_key_has_one_effect() {
+        let directory = TempDir::new().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let post = |path: &str, body: &'static str, name: &str| {
+            let mut command = put(path, body, Condition::default());
+            if let Command::Put {
+                idempotency_key, ..
+            } = &mut command
+            {
+                *idempotency_key = Some(name.to_owned());
+            }
+            run(&store, command)
+        };
+        let repeated = |path: &str| Outcome::Repeated {
+            path: path.to_owned(),
+        };
+        assert_eq!(post("/c/1", "x", "k"), Outcome::Created);
+        assert_eq!(post("/c/2", "x", "k"), repeated("/c/1"));
+        assert_eq!(post("/c/3", "y", "k"), Outcome::KeyReused);
+        assert_eq!(post("/c/4", "x", "other"), Outcome::Created);
+        assert_eq!(post("/d/1", "y", "k"), Outcome::Created);
+        // Also when the object is gone.
+        run(&store, delete("/c/1", Condition::default()));
+        assert_eq!(post("/c/5", "x", "k"), repeated("/c/1"));
+        assert_eq!(body(&store, "/c/5"), None);
+
+        let what = Expiring::IdempotencyKeys;
+        let before = to_millis(SystemTime::now()) + 1;
+        assert!(!store.has_expired(what, 1).unwrap());
+        assert!(store.has_expired(what, before).unwrap());
+        run(&store, Command::Expire { what, before });
+        assert!(!store.has_expired(what, before).unwrap());
+        assert_eq!(post("/c/6", "y", "k"), Outcome::Created);
+
+        // Many are removed in several steps.
+        for number in 0..EXPIRING_AT_ONCE {
+            post("/e/1", "x", &number.to_string());
+        }
+        let before = to_millis(SystemTime::now()) + 1;
+        let mut rounds = 0;
+        while store.has_expired(what, before).unwrap() {
+            run(&store, Command::Expire { what, before });
+            rounds += 1;
+        }
+        assert_eq!(rounds, 2);
+        let transaction = store.database.begin_read().unwrap();
+        assert!(transaction.open_table(KEYS).unwrap().is_empty().unwrap());
+    }
+
+    /// Whatever the disk was doing at that moment, everything that was acknowledged is there, and
+    /// the store works. What was not acknowledged is there completely or not at all.
+    #[test]
+    fn nothing_is_lost_when_the_power_fails() {
+        let directory = TempDir::new().unwrap();
+        let disk = Disk::new(directory.path().join("stashdb.redb"));
+        let mut random = StdRng::seed_from_u64(1);
+        let mut acknowledged: HashMap<String, Option<Bytes>> = HashMap::new();
+        let mut interrupted = 0;
+        for _ in 0..300 {
+            disk.fail_after(random.random_range(0..150));
+            let mut pending = None;
+            if let Ok(store) = Store::open(directory.path()) {
+                for _ in 0..100 {
+                    let path = PATHS[random.random_range(0..PATHS.len())].to_owned();
+                    let (command, body) = if random.random_bool(0.3) {
+                        (delete(&path, Condition::default()), None)
+                    } else {
+                        let body = vec![random.random(); random.random_range(0..20_000)];
+                        let body = Bytes::from(body);
+                        let command = put(&path, body.clone(), Condition::default());
+                        (command, Some(body))
+                    };
+                    if store.apply(&[command], b"").is_err() {
+                        pending = Some((path, body));
+                        break;
+                    }
+                    acknowledged.insert(path, body);
+                }
+            }
+            disk.lose_power(&mut random);
+            let store = Store::open(directory.path()).unwrap();
+            if let Some((path, new)) = pending {
+                let now = body(&store, &path);
+                let old = acknowledged.get(&path).cloned().flatten();
+                assert!(now == new || now == old, "{path} is broken");
+                interrupted += 1;
+                acknowledged.insert(path, now);
+            }
+            for (path, expected) in &acknowledged {
+                assert!(body(&store, path) == *expected, "{path} is wrong");
+            }
+            assert!(
+                list(&store, "/a/").objects.len() <= 2,
+                "there are objects that nobody has stored"
+            );
+        }
+        assert!(interrupted > 100, "{interrupted}");
+    }
+
+    #[test]
+    fn newer_versions_never_seem_older() {
+        let directory = TempDir::new().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let now = SystemTime::now();
+        for time in [now, now - std::time::Duration::from_secs(60)] {
+            let mut command = put("/a", format!("{time:?}"), Condition::default());
+            command.set_time(time);
+            run(&store, command);
+            let (metadata, _) = store.get("/a", |_| false).unwrap().unwrap();
+            assert_eq!(metadata.modified_millis(), to_millis(now));
         }
     }
 
@@ -795,7 +1055,7 @@ mod tests {
                     Some(value) => put(&path, vec![value], condition(&guard)),
                     None => delete(&path, condition(&guard)),
                 };
-                prop_assert_eq!(run(&store, command), expected);
+                prop_assert_eq!(&run(&store, command), &expected);
                 if allowed && expected != Outcome::NotFound {
                     changed.retain(|other| *other != path);
                     changed.push(path.clone());
@@ -823,10 +1083,7 @@ mod tests {
                     .collect();
                 prop_assert_eq!(&actual, &expected);
 
-                let listing = store.list(collection).unwrap().unwrap_or(Listing {
-                    revision: 0,
-                    objects: BTreeMap::new(),
-                });
+                let listing = list(&store, collection);
                 prop_assert_eq!(listing.revision, last);
                 let mut live: Vec<_> = expected
                     .into_iter()
@@ -897,25 +1154,23 @@ mod tests {
                     }
                     7 => {
                         let before = time.saturating_sub(age / 3);
-                        run(&store, Command::RemoveTombstones { before });
-                        prop_assert!(!store.has_tombstone_before(before).unwrap());
+                        let what = Expiring::Tombstones;
+                        run(&store, Command::Expire { what, before });
+                        prop_assert!(!store.has_expired(what, before).unwrap());
                     }
                     8 => {
                         // Begins from a listing.
-                        let listing = store.list(COLLECTION).unwrap();
-                        readers[reader] = listing.map_or_else(Default::default, |listing| {
-                            let progress = Progress { read: listing.revision, begun: 0 };
-                            (listing.objects.into_values().collect(), progress)
-                        });
+                        let listing = list(&store, COLLECTION);
+                        let progress = Progress { read: listing.revision, begun: 0 };
+                        readers[reader] = (listing.objects.into_values().collect(), progress);
                     }
                     _ => {
                         read(&store, &mut readers[reader]);
                     }
                 }
             }
-            let listing = store.list(COLLECTION).unwrap();
             let objects: BTreeSet<String> =
-                listing.map_or_else(BTreeSet::new, |listing| listing.objects.into_values().collect());
+                list(&store, COLLECTION).objects.into_values().collect();
             for reader in &mut readers {
                 let mut steps = 0;
                 while read(&store, reader) {
@@ -937,8 +1192,9 @@ mod tests {
             run(&store, delete(&path, Condition::default()));
         }
         let mut rounds = 0;
-        while store.has_tombstone_before(1).unwrap() {
-            run(&store, Command::RemoveTombstones { before: 1 });
+        let what = Expiring::Tombstones;
+        while store.has_expired(what, 1).unwrap() {
+            run(&store, Command::Expire { what, before: 1 });
             rounds += 1;
         }
         assert_eq!(rounds, 3);

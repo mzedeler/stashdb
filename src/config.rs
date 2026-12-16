@@ -37,6 +37,11 @@ pub struct Config {
     #[arg(long, env = "STASHDB_KEEP_TOMBSTONES", value_name = "TIME", default_value = "30d", value_parser = parse_period)]
     pub keep_tombstones: Period,
 
+    /// How long to remember the Idempotency-Key of each POST, in the same form. Repeating a POST
+    /// later than that creates another object.
+    #[arg(long, env = "STASHDB_KEEP_IDEMPOTENCY_KEYS", value_name = "TIME", default_value = "1d", value_parser = parse_period)]
+    pub keep_idempotency_keys: Period,
+
     /// All servers of the cluster with a number and an address for each, including this one:
     /// 1=10.0.0.1:4000,2=10.0.0.2:4000,3=10.0.0.3:4000. The addresses are for the servers
     /// to talk to each other, and must not be reachable by anybody else.

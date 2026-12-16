@@ -220,7 +220,7 @@ impl World {
     }
 
     pub fn receive(&mut self, reply: Reply) {
-        for rel in ["first", "next", "canonical"] {
+        for rel in ["first", "next", "canonical", "monitor"] {
             if let Some(target) = reply.link(rel) {
                 self.links.insert(rel.to_owned(), target);
             }

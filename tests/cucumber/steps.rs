@@ -5,8 +5,11 @@ use std::io::Read;
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use cucumber::gherkin::Step;
 use cucumber::{given, then, when};
+use sha2::{Digest, Sha256};
 use stashdb::coding::Coding;
 use tokio::time::{sleep, timeout};
 
@@ -49,12 +52,14 @@ fn headers(world: &World, step: &Step) -> Headers {
     rows(step)
         .iter()
         .map(|row| {
-            let value = if row[1].contains("{etag}") {
+            let mut value = row[1].clone();
+            if value.contains("{etag}") {
                 let etag = world.etag.as_ref().expect("no ETag remembered");
-                row[1].replace("{etag}", etag)
-            } else {
-                row[1].clone()
-            };
+                value = value.replace("{etag}", etag);
+            }
+            for (name, remembered) in &world.remembered {
+                value = value.replace(&format!("{{{name}}}"), remembered);
+            }
             (row[0].clone(), value)
         })
         .collect()
@@ -265,6 +270,13 @@ async fn body_is_compressed_text(world: &mut World, coding: String) {
     );
 }
 
+#[then(regex = r#"^the checksum in "([^"]*)" is that of the body$"#)]
+async fn checksum_is_right(world: &mut World, name: String) {
+    let checksum = world.reply().header(&name).expect("no checksum");
+    let digest = BASE64_STANDARD.encode(Sha256::digest(&world.reply().body));
+    assert_eq!(checksum, format!("sha-256=:{digest}:"));
+}
+
 #[then("the body is byte for byte what I sent")]
 async fn body_is_as_uploaded(world: &mut World) {
     assert!(world.reply().body == world.uploaded);
@@ -443,6 +455,33 @@ async fn simultaneous_uploads(
     for (body, upload) in uploads {
         world.replies.push((body, upload.await.unwrap()));
     }
+}
+
+#[when(regex = r#"^(\d+) clients POST "([^"]*)" to "([^"]*)" at the same time with headers:$"#)]
+async fn simultaneous_repeats(
+    world: &mut World,
+    step: &Step,
+    count: usize,
+    body: String,
+    path: String,
+) {
+    let headers = headers(world, step);
+    let uploads: Vec<_> = (0..count)
+        .map(|_| tokio::spawn(world.request("POST", &path, &headers, body.clone().into())))
+        .collect();
+    for upload in uploads {
+        world.replies.push((body.clone(), upload.await.unwrap()));
+    }
+}
+
+#[then(regex = r#"^all of them got the same header "([^"]*)"$"#)]
+async fn same_header_for_all(world: &mut World, name: String) {
+    let values: HashSet<_> = world
+        .replies
+        .iter()
+        .map(|(_, reply)| reply.header(&name).expect("no such header"))
+        .collect();
+    assert_eq!(values.len(), 1, "{values:?}");
 }
 
 #[when("I remember the ETag")]

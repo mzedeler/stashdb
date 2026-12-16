@@ -10,9 +10,6 @@ object safely is:
 The condition is checked at the moment of writing, so it holds however many clients write at
 the same time.
 
-`If-Unmodified-Since` is not supported yet, see [BACKLOG.md](../../../BACKLOG.md). Be
-careful: it is ignored, so the object is overwritten.
-
 ## Background:
 
 * Given a running server
@@ -119,6 +116,56 @@ The same conditions work for `DELETE`.
 * Then the status is 412
 * And GET `/a` returns `hello`
 
+## Rule: If-Unmodified-Since is a weaker If-Match
+
+It takes the `Last-Modified` that the client has seen. That is in whole seconds, so **a change within
+the same second goes unnoticed, and is overwritten**. Use `If-Match` if you can. When a request has
+both, the date is ignored.
+
+It has no effect if the object doesn't exist, so a `PUT` creates the object again if somebody has
+deleted it. HTTP requires that. `If-Match` would refuse it.
+
+Dates of newer versions are never earlier than those of older ones, even if a server with a slow
+clock takes over. See [`newer_versions_never_seem_older`](../../../src/store.rs).
+
+### Scenario: Nobody has changed the object
+
+* Given the object `/a` contains `old`
+* When I GET `/a`
+* And I remember the header `Last-Modified`
+* And I PUT `new` to `/a` with headers:
+  | Header              | Value           |
+  |---------------------|-----------------|
+  | If-Unmodified-Since | {Last-Modified} |
+* Then the status is 204
+
+### Scenario: Somebody has changed the object
+
+* Given the object `/a` contains `mine`
+* When I GET `/a`
+* And I remember the header `Last-Modified`
+* And 2 seconds pass
+* And the object `/a` contains `theirs`
+* And I PUT `mine again` to `/a` with headers:
+  | Header              | Value           |
+  |---------------------|-----------------|
+  | If-Unmodified-Since | {Last-Modified} |
+* Then the status is 412
+* When I DELETE `/a` with headers:
+  | Header              | Value           |
+  |---------------------|-----------------|
+  | If-Unmodified-Since | {Last-Modified} |
+* Then the status is 412
+* And GET `/a` returns `theirs`
+
+### Scenario: The object doesn't exist
+
+* When I PUT `hello` to `/a` with headers:
+  | Header              | Value                         |
+  |---------------------|-------------------------------|
+  | If-Unmodified-Since | Thu, 01 Jan 1970 00:00:00 GMT |
+* Then the status is 201
+
 ## Rule: Conditions on objects that don't exist
 
 An object that doesn't exist matches no ETag, not even `*`. When a condition doesn't hold,
@@ -147,7 +194,8 @@ An object that doesn't exist matches no ETag, not even `*`. When a condition doe
 ## Rule: Conditions that can't be understood are refused, not ignored
 
 Forgotten quotes are an easy mistake. Ignoring the condition could overwrite the very data
-that it should protect, so the answer is `400`. This applies to `GET` as well.
+that it should protect, so the answer is `400`. This applies to `GET` as well, except for
+`If-Modified-Since`.
 
 More examples are in [`malformed_headers_are_refused`](../../../src/condition.rs).
 
@@ -163,9 +211,10 @@ More examples are in [`malformed_headers_are_refused`](../../../src/condition.rs
 
 #### Examples:
 
-| request         | header        | value     |
-|-----------------|---------------|-----------|
-| GET "/a"        | If-None-Match | unquoted  |
-| PUT "x" to "/a" | If-Match      | unquoted  |
-| PUT "x" to "/a" | If-None-Match | "unclosed |
-| DELETE "/a"     | If-Match      | unquoted  |
+| request         | header              | value     |
+|-----------------|---------------------|-----------|
+| GET "/a"        | If-None-Match       | unquoted  |
+| PUT "x" to "/a" | If-Match            | unquoted  |
+| PUT "x" to "/a" | If-None-Match       | "unclosed |
+| DELETE "/a"     | If-Match            | unquoted  |
+| PUT "x" to "/a" | If-Unmodified-Since | yesterday |

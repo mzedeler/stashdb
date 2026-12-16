@@ -8,8 +8,7 @@ curl -i http://127.0.0.1:3000/a -H 'If-None-Match: "…the ETag…"'
 
 The answer is `304` without a body if the copy is still current.
 
-`If-Modified-Since` is not supported yet, see [BACKLOG.md](../../../BACKLOG.md). It is
-ignored, so the client gets the whole object.
+Clients that only know when they got their copy can use dates instead.
 
 ## Background:
 
@@ -77,3 +76,49 @@ ETags may contain commas, see [`tags_may_contain_commas`](../../../src/condition
 |---------------|---------|--------|
 | If-None-Match | {etag}  | 304    |
 | If-Match      | "other" | 412    |
+
+## Rule: Dates work too, but not as well
+
+`If-Modified-Since` gives `304` if the object hasn't changed since a date, which should be the
+`Last-Modified` of the copy. `If-Unmodified-Since` gives `412` if it has.
+
+Dates are in whole seconds. If an object changes twice within a second, a client can have the first
+version and never learn about the second. So use ETags if you can. When a request has both,
+the date is ignored.
+
+`If-Modified-Since` is also ignored if it isn't a date, as HTTP requires. That does no harm: the
+client gets the whole object. The three ways to write a date are in
+[`etags_win_over_dates`](../../../src/condition.rs).
+
+### Scenario Outline: With the date of the copy, or another one
+
+* Given the object `/a` contains `hello`
+* When I GET `/a`
+* And I remember the header `Last-Modified`
+* And I GET `/a` with headers:
+  | Header     | Value     |
+  |------------|-----------|
+  | \<header\> | \<value\> |
+* Then the status is \<status\>
+
+#### Examples:
+
+| header              | value                         | status |
+|---------------------|-------------------------------|--------|
+| If-Modified-Since   | {Last-Modified}               | 304    |
+| If-Modified-Since   | Thu, 01 Jan 1970 00:00:00 GMT | 200    |
+| If-Modified-Since   | yesterday                     | 200    |
+| If-Unmodified-Since | {Last-Modified}               | 200    |
+| If-Unmodified-Since | Thu, 01 Jan 1970 00:00:00 GMT | 412    |
+
+### Scenario: The ETag counts if there are both
+
+* Given the object `/a` contains `hello`
+* When I GET `/a`
+* And I remember the header `Last-Modified`
+* And I GET `/a` with headers:
+  | Header            | Value           |
+  |-------------------|-----------------|
+  | If-None-Match     | "other"         |
+  | If-Modified-Since | {Last-Modified} |
+* Then the status is 200

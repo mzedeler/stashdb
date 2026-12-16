@@ -32,6 +32,38 @@ pub fn to_url(path: &str) -> String {
     }
 }
 
+/// Writes a name so that it can be part of a query.
+pub fn encode(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// Reads a name in a query. The result is spelled like the names in the store.
+pub fn decode(encoded: &str) -> String {
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut rest = encoded.as_bytes();
+    while let [first, after @ ..] = rest {
+        let escaped = match rest {
+            [b'%', digits @ ..] => digits
+                .get(..2)
+                .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|digits| str::from_utf8(digits).ok())
+                .and_then(|digits| u8::from_str_radix(digits, 16).ok()),
+            _ => None,
+        };
+        decoded.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() { &rest[3..] } else { after };
+    }
+    normalize(&String::from_utf8_lossy(&decoded))
+}
+
 /// Gives equivalent spellings of a path the same name, because clients differ in what
 /// they percent-encode: `/%7euser` and `/~user` are the same path (RFC 3986, 6.2.2).
 /// Escapes that make a difference, such as `%2F`, are kept. The result is plain ASCII, so
@@ -128,6 +160,15 @@ mod tests {
     fn urls_never_start_with_two_slashes() {
         assert_eq!(to_url("/a//b"), "/a//b");
         assert_eq!(to_url("//a"), "/.//a");
+    }
+
+    #[test]
+    fn names_survive_being_in_a_query() {
+        for name in ["a", "a&b=c+d#e", "100%", "a%2Fb", "%C3%A6", "~-._", "%25"] {
+            assert_eq!(decode(&encode(name)), name);
+        }
+        assert_eq!(decode("æ"), "%C3%A6");
+        assert_eq!(decode("%zz%"), "%zz%");
     }
 
     #[test]

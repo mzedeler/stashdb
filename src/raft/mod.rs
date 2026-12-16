@@ -706,6 +706,7 @@ mod tests {
             ),
             body,
             condition: Condition::default(),
+            idempotency_key: None,
         }
     }
 

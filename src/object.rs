@@ -4,6 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::coding::{self, Coding, Invalid};
+use crate::condition::Version;
 use crate::store::to_millis;
 
 /// Everything that is stored about an object apart from its body.
@@ -100,6 +101,25 @@ impl Metadata {
 
     pub fn modified(&self) -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_millis(self.modified_millis)
+    }
+
+    /// Makes sure that a newer version of an object never seems older, not even if the server
+    /// that leads now has a clock that is behind.
+    pub fn follow(&mut self, previous: &Metadata) {
+        self.modified_millis = self.modified_millis.max(previous.modified_millis);
+    }
+
+    /// In milliseconds, like all times in the store.
+    pub fn modified_millis(&self) -> u64 {
+        self.modified_millis
+    }
+
+    /// What conditions look at.
+    pub fn version(&self) -> Version<'_> {
+        Version {
+            etag: &self.etag,
+            modified: self.modified_millis / 1000,
+        }
     }
 
     /// The length with a compression, if it is known without trying.

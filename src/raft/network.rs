@@ -36,8 +36,9 @@ pub const RECIPIENT: &str = "stashdb-recipient";
 const CONNECTING: Duration = Duration::from_secs(1);
 /// How long a server may take to answer a small request.
 const ANSWERING: Duration = Duration::from_secs(5);
-/// How slow a connection can be before it counts as broken, in bytes per second.
-const SLOWEST: u64 = 2 * 1024 * 1024;
+/// How slow a connection can be before it counts as broken, in bytes per second. If this was too
+/// high, a large object could never be copied, and all changes after it would wait for it.
+const SLOWEST: u64 = 128 * 1024;
 
 /// Answers are small, except that nobody should be able to fill our memory with one.
 const LARGEST_ANSWER: usize = 1024 * 1024;

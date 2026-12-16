@@ -17,6 +17,7 @@ chapters in order, or pick what you need.
 - [Storing objects](2_objects/storing.feature.md): `PUT` and `DELETE`, and what is stored
 - [Reading objects](2_objects/reading.feature.md): `GET` and `HEAD`
 - [Compression](2_objects/compression.feature.md): what is compressed, and what clients get
+- [Checksums](2_objects/checksums.feature.md): noticing damaged transfers
 - [Paths](2_objects/paths.feature.md): percent-encoding and slashes
 - [Uploads](2_objects/uploads.feature.md): broken connections, and many uploads at once
 - [The size limit](2_objects/size_limit.feature.md)
@@ -37,6 +38,7 @@ chapters in order, or pick what you need.
 - [Long polling](4_collections/long_polling.feature.md): waiting for the next change
 - [Listing a collection](4_collections/listing.feature.md): an overview as JSON
 - [Adding objects to a collection](4_collections/adding_objects.feature.md): `POST`
+- [Repeating a POST](4_collections/repeating_a_post.feature.md): `Idempotency-Key`
 
 ## 5. Operations
 

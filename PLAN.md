@@ -30,7 +30,9 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 - `ETag` is strong and the same for `PUT`, `GET` and `HEAD`. It covers the body and
   the stored headers. With another compression than the uploaded one, it has a suffix.
 - `If-Match` and `If-None-Match` are evaluated when the write is applied, so
-  compare-and-swap is safe under concurrency.
+  compare-and-swap is safe under concurrency. So is `If-Unmodified-Since`, which counts if there
+  is no `If-Match`.
+- `Content-Digest` and `Repr-Digest` are checked on upload, and returned on request.
 
 ### Collections: paths that end in `/`
 
@@ -49,12 +51,14 @@ the same thing back. Several servers form a Raft cluster with automatic failover
   when the server stops, it answers like the end of the feed, and the client can retry.
 - `404` if the collection has never had children and `/foo` doesn't exist. If only
   `/foo` exists, the collection is empty: `204`. The root `/` always exists.
-- `GET /foo/?list` returns `{"name": "/foo/name", ...}` without deleted objects. It has
-  a `next` link too, so a reader can start from a listing and follow changes from there.
+- `GET /foo/?list` returns `{"name": "/foo/name", ...}` without deleted objects, up to 1,000 at
+  a time. `rel=next` leads to the next page, and `rel=monitor` to the changes since the first
+  page, so a reader can start from a listing.
 - Feeds and listings are sent with `Cache-Control: no-store`.
 - `PUT` and `DELETE` on a collection get `405`.
 - `POST /foo/` creates an object with a generated name and returns it as
-  `rel=canonical` and in `Location`.
+  `rel=canonical` and in `Location`. The same `Idempotency-Key` gives the same object. Keys are part
+  of the replicated state, and are kept for a day.
 
 ### Left out on purpose
 
@@ -117,11 +121,12 @@ Three nodes survive one failure. Two nodes survive none.
 ### Timing
 
 Heartbeats are sent every 250 ms. An election starts after 1 to 2 seconds of silence. Measured
-with three nodes on one machine and a shared disk, so networks aren't taken into account:
+with three nodes on one machine and a shared disk:
 
 | Event | Result |
 |---|---|
 | Leader killed | writes continue after about 3 s |
+| Cable of the leader pulled | writes continue after about 4 s (`tests/network.rs`) |
 | Leader told to stop | writes continue after less than 0.1 s |
 | `PUT` of 1 kB | 270/s with one client, 5,400/s with 64 |
 | `GET` of 1 kB | 1,900/s with one client, 10,600/s with 64 |
@@ -145,9 +150,8 @@ remains the default.
    single server with data.
 7. **Hardening.**
    - Done: compression, removal of old tombstones, a way to continue when most nodes are lost
-     forever, and fault tests with `turmoil`.
-   - On hold: TLS, bearer auth, metrics, backup, caching headers for objects, and paging of large
-     listings.
+     forever, fault tests with `turmoil`, and paging of large listings.
+   - On hold: TLS, bearer auth, metrics, backup, and caching headers for objects.
 
 ## Old bugs to guard against
 
@@ -167,6 +171,13 @@ remains the default.
   executable over HTTP. `DOCUMENTING.md` has the principles.
 - `src/raft/simulation.rs` runs clusters on a simulated network, where connections break and
   servers crash.
+- `src/disk/simulation.rs` is a disk that loses power. Whatever hasn't been synced may be lost, in part
+  and in any order. Crashes in the simulated clusters use it, and so does
+  `nothing_is_lost_when_the_power_fails` in `src/store.rs`.
+- `tests/network.rs` runs clusters on a real network in Linux network namespaces: slow connections,
+  lost packets, and pulled cables. It is left out where namespaces aren't allowed, unless
+  `STASHDB_NETWORK=1` is set, as in CI. On Ubuntu, they may need
+  `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 - Features that aren't implemented yet are tagged `@pending` and skipped. Each step of
   the plan removes the tag from the features it delivers.
 

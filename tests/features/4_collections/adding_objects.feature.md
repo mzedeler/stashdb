@@ -9,9 +9,8 @@ curl -i http://127.0.0.1:3000/notes/ -H 'Content-Type: text/plain' -d 'Buy milk'
 
 Names begin with the time, so that a listing is roughly in order of creation.
 
-Repeating a `POST` creates another object. Clients that need to retry safely should choose a
-name themselves and use `PUT` with `If-None-Match: *`. [BACKLOG.md](../../../BACKLOG.md)
-describes `Idempotency-Key`, which would help here.
+Repeating a `POST` creates another object, unless it has an `Idempotency-Key`. That is the subject of
+[Repeating a POST](repeating_a_post.feature.md).
 
 ## Background:
 

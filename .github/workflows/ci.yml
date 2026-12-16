@@ -24,6 +24,9 @@ jobs:
           rustup default "$version"
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Allow the network tests to create networks of their own
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo test --locked
         env:
           STASHDB_SLOW: 1
+          STASHDB_NETWORK: 1

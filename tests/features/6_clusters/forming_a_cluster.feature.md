@@ -26,6 +26,11 @@ The addresses in the list are for the servers to talk to each other. **They are 
 yet: anybody who can reach them can read and change everything.** Use a private network.
 Clients use the addresses in `--listen`.
 
+The leader sends every object to all other servers, and the next change waits until enough of them
+have it. So the connections decide how fast you can write. They need at least 1 Mbit/s for each server
+that the leader sends to. `a_large_object_on_a_very_slow_connection` in `tests/network.rs` shows
+what happens on slow ones: after 30 seconds the client gets `504`, but the object is stored later.
+
 `curl http://10.0.0.1:4000/status` tells which server leads, among other things.
 
 ## Rule: All servers have to be there when a cluster is formed

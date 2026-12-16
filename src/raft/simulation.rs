@@ -5,8 +5,9 @@
 //! that isn't the continuation of what somebody has seen before means that a change was lost,
 //! made twice, or read too late.
 //!
-//! The network and the clocks are simulated, but disks and threads are real. A test that fails
-//! may therefore not fail the same way when it is repeated with the same seed.
+//! The network, the clocks and the disks are simulated. A server that crashes also loses what its
+//! disk had not written yet, as in a power failure. Threads are real, so a test that fails may not
+//! fail the same way when it is repeated with the same seed.
 //!
 //! Servers that were away for so long that they need a snapshot aren't simulated. While a
 //! snapshot is received, a thread waits for the network, and the simulation waits for the
@@ -30,6 +31,7 @@ use turmoil::Sim;
 use super::{Error, Node};
 use crate::condition::Condition;
 use crate::config::Cluster;
+use crate::disk::simulation::Disk;
 use crate::object::{Metadata, StoredHeaders};
 use crate::store::{Command, Next, Outcome, Progress, Store};
 
@@ -258,6 +260,7 @@ impl Client {
             metadata: Metadata::new(StoredHeaders::default(), &body, now),
             body,
             condition: Condition::from_headers(&headers).unwrap(),
+            idempotency_key: None,
         };
         match self.node.submit(command).await {
             Ok(Outcome::Created | Outcome::Replaced) => {
@@ -274,6 +277,9 @@ impl Client {
 struct Simulation {
     sim: Sim<'static>,
     history: Shared,
+    /// Two for each server.
+    disks: Vec<(u64, Arc<Disk>)>,
+    random: StdRng,
     began: Instant,
     _directory: TempDir,
 }
@@ -295,9 +301,13 @@ impl Simulation {
             .max_message_latency(Duration::from_millis(20))
             .tcp_capacity(1 << 16)
             .build();
+        let mut disks = Vec::new();
         for server in SERVERS {
             let data_dir = directory.path().join(server.to_string());
             std::fs::create_dir(&data_dir).unwrap();
+            for file in ["stashdb.redb", "log.redb"] {
+                disks.push((server, Disk::new(data_dir.join(file))));
+            }
             let history = Arc::clone(&history);
             sim.host(name(server), move || {
                 serve(server, data_dir.clone(), Arc::clone(&history))
@@ -306,6 +316,8 @@ impl Simulation {
         let mut simulation = Self {
             sim,
             history,
+            disks,
+            random: StdRng::seed_from_u64(seed),
             began: Instant::now(),
             _directory: directory,
         };
@@ -363,6 +375,17 @@ impl Simulation {
                 history.successes.get(server).copied().unwrap_or_default() >= before + 10
             })
         });
+    }
+
+    /// Stops a server and its disks in the middle of whatever they are doing.
+    fn crash(&mut self, server: u64) {
+        for (owner, disk) in &self.disks {
+            if *owner == server {
+                disk.lose_power(&mut self.random);
+            }
+        }
+        self.sim.crash(name(server));
+        self.history().leading.remove(&server);
     }
 
     fn repair(&mut self) {
@@ -438,6 +461,22 @@ fn a_broken_link_between_two_servers_stops_nobody_for_long() {
     simulation.finish();
 }
 
+/// Then only what is on the disks counts.
+#[test]
+fn nothing_is_lost_when_all_servers_lose_power() {
+    let mut simulation = Simulation::new(4);
+    for _ in 0..15 {
+        for server in SERVERS {
+            simulation.crash(server);
+        }
+        for server in SERVERS {
+            simulation.sim.bounce(name(server));
+        }
+        simulation.wait_for_answers_from(&SERVERS);
+    }
+    simulation.finish();
+}
+
 /// One thing after the other goes wrong, with and without time to recover.
 #[test]
 fn nothing_is_lost_whatever_happens() {
@@ -481,8 +520,7 @@ fn random_faults(seed: u64) {
             // Nothing arrives for a while, and then everything at once.
             4 => rest.iter().for_each(|n| sim.hold(name(victim), name(*n))),
             5 => {
-                sim.crash(name(victim));
-                simulation.history().leading.remove(&victim);
+                simulation.crash(victim);
                 simulation.run(Duration::from_millis(random.random_range(0..5000)));
                 simulation.sim.bounce(name(victim));
             }

@@ -41,7 +41,8 @@ Use it to find out whether an object exists, how large it is, or whether it has 
 
 ## Rule: Last-Modified is the time of the latest PUT
 
-HTTP dates have a resolution of one second, so use the `ETag` to detect changes.
+HTTP dates have a resolution of one second, so use the `ETag` to detect changes. Dates can be used in
+[conditions](../3_conditional_requests/conditional_reads.feature.md) too.
 
 ### Scenario: Last-Modified is the time of the PUT
 

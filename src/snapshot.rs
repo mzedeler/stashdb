@@ -13,7 +13,9 @@ use redb::{
     WriteTransaction,
 };
 
-use crate::store::{BODIES, CHANGES, DELETIONS, HORIZONS, NUMBERS, OBJECTS, POSITION, TOMBSTONES};
+use crate::store::{
+    BODIES, CHANGES, DELETIONS, HORIZONS, KEY_TIMES, KEYS, NUMBERS, OBJECTS, POSITION, TOMBSTONES,
+};
 
 const END: u8 = 0xff;
 
@@ -58,6 +60,8 @@ impl Snapshot {
         send(&self.transaction, 5, POSITION, output)?;
         send(&self.transaction, 6, DELETIONS, output)?;
         send(&self.transaction, 7, HORIZONS, output)?;
+        send(&self.transaction, 8, KEYS, output)?;
+        send(&self.transaction, 9, KEY_TIMES, output)?;
         output.write_all(&[END])?;
         Ok(output.flush()?)
     }
@@ -80,6 +84,8 @@ impl Snapshot {
             let mut position = transaction.open_table(POSITION)?;
             let mut deletions = transaction.open_table(DELETIONS)?;
             let mut horizons = transaction.open_table(HORIZONS)?;
+            let mut keys = transaction.open_table(KEYS)?;
+            let mut key_times = transaction.open_table(KEY_TIMES)?;
             let input = &mut BufReader::with_capacity(256 * 1024, input);
             loop {
                 let table = u8::from_le_bytes(read_array(input)?);
@@ -97,6 +103,8 @@ impl Snapshot {
                     5 => insert(&mut position, &key, &value)?,
                     6 => insert(&mut deletions, &key, &value)?,
                     7 => insert(&mut horizons, &key, &value)?,
+                    8 => insert(&mut keys, &key, &value)?,
+                    9 => insert(&mut key_times, &key, &value)?,
                     _ => anyhow::bail!("there is no table {table}"),
                 }
             }
