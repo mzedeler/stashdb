@@ -3,7 +3,9 @@
 pub mod condition;
 pub mod config;
 pub mod object;
+pub mod raft;
 pub mod server;
+pub mod snapshot;
 pub mod store;
 pub mod target;
 pub mod upload;

@@ -17,9 +17,25 @@ impl Target {
     }
 }
 
+/// The collection that an object is an immediate child of.
+pub fn collection_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |slash| &path[..=slash])
+}
+
+/// Writes a path as a URL that leads to it. A URL that starts with `//` would name a
+/// different host instead (RFC 3986, 4.2).
+pub fn to_url(path: &str) -> String {
+    if path.starts_with("//") {
+        format!("/.{path}")
+    } else {
+        path.to_owned()
+    }
+}
+
 /// Gives equivalent spellings of a path the same name, because clients differ in what
 /// they percent-encode: `/%7euser` and `/~user` are the same path (RFC 3986, 6.2.2).
-/// Escapes that make a difference, such as `%2F`, are kept.
+/// Escapes that make a difference, such as `%2F`, are kept. The result is plain ASCII, so
+/// it can be used in headers.
 fn normalize(path: &str) -> String {
     let mut result = String::with_capacity(path.len());
     let mut rest = path;
@@ -46,7 +62,18 @@ fn normalize(path: &str) -> String {
         }
     }
     result.push_str(rest);
-    result
+    if result.is_ascii() {
+        return result;
+    }
+    let mut ascii = String::with_capacity(result.len());
+    for byte in result.bytes() {
+        if byte.is_ascii() {
+            ascii.push(char::from(byte));
+        } else {
+            ascii.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    ascii
 }
 
 #[cfg(test)]
@@ -83,6 +110,24 @@ mod tests {
     #[test]
     fn needless_escapes_make_no_difference() {
         assert_eq!(Target::from_path("/%7Euser/%61"), object("/~user/a"));
+    }
+
+    #[test]
+    fn letters_outside_ascii_are_escaped() {
+        assert_eq!(Target::from_path("/æ"), object("/%C3%A6"));
+    }
+
+    #[test]
+    fn objects_belong_to_the_nearest_collection() {
+        assert_eq!(collection_of("/a"), "/");
+        assert_eq!(collection_of("/a/b"), "/a/");
+        assert_eq!(collection_of("/a//b"), "/a//");
+    }
+
+    #[test]
+    fn urls_never_start_with_two_slashes() {
+        assert_eq!(to_url("/a//b"), "/a//b");
+        assert_eq!(to_url("//a"), "/.//a");
     }
 
     #[test]

@@ -2,23 +2,24 @@
 
 use axum::http::HeaderMap;
 use axum::http::header::{HeaderName, IF_MATCH, IF_NONE_MATCH};
+use serde::{Deserialize, Serialize};
 
 /// What must be true of the stored object for a request to go ahead.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Condition {
     pub if_match: Option<Tags>,
     pub if_none_match: Option<Tags>,
 }
 
 /// The value of one of the headers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tags {
     /// `*`, which stands for any existing object.
     Any,
     List(Vec<Tag>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     pub weak: bool,
     /// The tag including its quotes.

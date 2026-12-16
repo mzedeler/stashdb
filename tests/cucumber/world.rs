@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
 use reqwest::{Client, Method, StatusCode};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
+use crate::connection::Upload;
 use crate::server::{Failure, Server};
 
 /// Request headers, as listed in a scenario.
@@ -56,7 +57,10 @@ pub struct World {
     directory: TempDir,
     client: Client,
     options: Vec<String>,
+    pub environment: Vec<(String, String)>,
     server: Option<Server>,
+    /// The exit of a server that was told to stop in the background.
+    pub stopping: Option<JoinHandle<ExitStatus>>,
     pub failure: Option<Failure>,
     pub exit: Option<ExitStatus>,
     reply: Option<Reply>,
@@ -64,9 +68,19 @@ pub struct World {
     /// "next" link after other requests have been made.
     links: HashMap<String, String>,
     pub etag: Option<String>,
+    /// Other headers to compare with later.
+    pub remembered: Headers,
+    /// The latest large body that was sent.
+    pub sent: Vec<u8>,
+    /// An upload that has begun but isn't complete.
+    pub upload: Option<Upload>,
     pub long_poll: Option<JoinHandle<Reply>>,
+    pub long_poll_started: Option<Instant>,
     /// Replies to simultaneous requests, along with the bodies that were sent.
     pub replies: Vec<(String, Reply)>,
+    /// Paths and bodies of writes that the server has confirmed.
+    pub acknowledged: Vec<(String, String)>,
+    pub readers: Vec<JoinHandle<Reply>>,
 }
 
 impl World {
@@ -74,20 +88,28 @@ impl World {
         Self {
             directory: TempDir::new().unwrap(),
             client: Client::builder()
-                .timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(90)) // longer than any long-poll
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()
                 .unwrap(),
             options: Vec::new(),
+            environment: Vec::new(),
             server: None,
+            stopping: None,
             failure: None,
             exit: None,
             reply: None,
             links: HashMap::new(),
             etag: None,
+            remembered: Headers::new(),
+            sent: Vec::new(),
+            upload: None,
             long_poll: None,
+            long_poll_started: None,
             replies: Vec::new(),
+            acknowledged: Vec::new(),
+            readers: Vec::new(),
         }
     }
 
@@ -100,7 +122,7 @@ impl World {
             previous.kill().await;
         }
         self.options = options;
-        match Server::start(&self.data_dir(), &self.options).await {
+        match Server::start(&self.data_dir(), &self.options, &self.environment).await {
             Ok(server) => self.server = Some(server),
             Err(failure) => self.failure = Some(failure),
         }
@@ -111,6 +133,16 @@ impl World {
         if let Some(failure) = &self.failure {
             panic!("the server didn't start: {}", failure.stderr);
         }
+    }
+
+    /// Tries to start another server while the first keeps running.
+    pub async fn try_start_second(&mut self) {
+        let second = Server::start(&self.data_dir(), &self.options, &self.environment).await;
+        self.failure = second.err();
+    }
+
+    pub fn url(&self) -> &str {
+        &self.server.as_ref().expect("the server isn't running").url
     }
 
     /// Starts the server again with the same data and options.
@@ -130,11 +162,22 @@ impl World {
         headers: &Headers,
         body: Vec<u8>,
     ) -> impl Future<Output = Reply> + Send + use<> {
-        let server = self.server.as_ref().expect("the server isn't running");
+        let reply = self.try_request(method, path, headers, body);
+        async move { reply.await.expect("no complete response") }
+    }
+
+    /// Like `request`, for when the server may go away.
+    pub fn try_request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &Headers,
+        body: Vec<u8>,
+    ) -> impl Future<Output = reqwest::Result<Reply>> + Send + use<> {
         let method: Method = method.parse().unwrap();
         let mut request = self
             .client
-            .request(method.clone(), format!("{}{path}", server.url));
+            .request(method.clone(), format!("{}{path}", self.url()));
         for (name, value) in headers {
             request = request.header(name, value);
         }
@@ -142,16 +185,12 @@ impl World {
             request = request.body(body);
         }
         async move {
-            let response = request.send().await.expect("no response");
-            Reply {
+            let response = request.send().await?;
+            Ok(Reply {
                 status: response.status(),
                 headers: response.headers().clone(),
-                body: response
-                    .bytes()
-                    .await
-                    .expect("incomplete response")
-                    .to_vec(),
-            }
+                body: response.bytes().await?.to_vec(),
+            })
         }
     }
 
@@ -217,7 +256,10 @@ impl World {
                 return changes;
             }
             changes.push(reply);
-            assert!(changes.len() <= 1000, "the feed of {collection} never ends");
+            assert!(
+                changes.len() <= 50_000,
+                "the feed of {collection} never ends"
+            );
             self.get(&next).await;
         }
     }

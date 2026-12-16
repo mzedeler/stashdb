@@ -25,11 +25,16 @@ pub struct Failure {
 }
 
 impl Server {
-    pub async fn start(data_dir: &Path, options: &[String]) -> Result<Self, Failure> {
+    pub async fn start(
+        data_dir: &Path,
+        options: &[String],
+        environment: &[(String, String)],
+    ) -> Result<Self, Failure> {
         let mut process = Command::new(env!("CARGO_BIN_EXE_stashdb"))
             .args(["--listen", "127.0.0.1:0", "--data-dir"])
             .arg(data_dir)
             .args(options)
+            .envs(environment.iter().cloned())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -66,14 +71,18 @@ impl Server {
     }
 
     /// Asks the server to stop, like an init system would.
-    pub async fn stop(mut self) -> ExitStatus {
+    pub async fn stop(self) -> ExitStatus {
+        self.stop_with("TERM").await
+    }
+
+    pub async fn stop_with(mut self, signal: &str) -> ExitStatus {
         let pid = self.process.id().expect("the server has already exited");
         let sent = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+            .args([&format!("-{signal}"), &pid.to_string()])
             .status()
             .await
             .unwrap();
-        assert!(sent.success(), "can't send SIGTERM to the server");
+        assert!(sent.success(), "can't send a signal to the server");
         wait(&mut self.process).await
     }
 

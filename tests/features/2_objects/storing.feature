@@ -1,10 +1,22 @@
-Feature: Objects
-  A path that doesn't end in "/" is an object. GET returns exactly what was PUT.
+Feature: Storing objects
+  A path that doesn't end in `/` is an object.
+
+  - `PUT` creates it and answers `201`, or replaces it and answers `204`.
+  - `GET` returns it.
+  - `DELETE` removes it and answers `204`, or `404` if there was nothing to delete.
+
+  When the answer arrives, the change is safely on disk.
 
   Background:
     Given a running server
 
   Rule: What you PUT is what you GET
+    The server stores the body, `Content-Type` and `Content-Encoding`, and returns them as they
+    were. It guesses nothing, converts nothing and compresses nothing. Other request headers are
+    not stored.
+
+    This also means that an object stored as gzip is returned as gzip, whatever the client says
+    in `Accept-Encoding`. `BACKLOG.md` has a plan for clients that can't handle that.
 
     Scenario: The body comes back
       When I PUT "hello" to "/a"
@@ -48,6 +60,13 @@ Feature: Objects
       Then the header "Content-Encoding" is "gzip"
       And the body is every possible byte
 
+    Scenario: Several encodings come back in the same order
+      When I PUT "hello" to "/a" with headers:
+        | Content-Encoding | deflate |
+        | Content-Encoding | gzip    |
+      And I GET "/a"
+      Then the header "Content-Encoding" is "deflate, gzip"
+
     Scenario: Accept-Encoding doesn't change what is returned
       Given the object "/a" contains "hello"
       When I GET "/a" with headers:
@@ -56,6 +75,12 @@ Feature: Objects
       And the body is "hello"
 
   Rule: Objects can be replaced and deleted
+    Replacing an object replaces all of it. Nothing is left of the old body and headers.
+
+    To find out about deletions, read the collection. See `4_collections/deletions.feature`.
+
+    That the old body is removed from the disk too is checked by
+    `src/store.rs::replaced_bodies_are_not_kept`.
 
     Scenario: PUT replaces an existing object
       Given the object "/a" contains "old"
@@ -89,6 +114,11 @@ Feature: Objects
       Then the status is 404
 
   Rule: Objects don't affect each other
+    Paths look like a directory tree, but objects don't contain each other: both `/b` and `/b/1`
+    can exist, with or without the other.
+
+    Long random sequences of writes are compared with a much simpler model of the store in
+    `src/store.rs::behaves_like_a_simple_model`.
 
     Scenario: Several objects, some on top of others
       Given the object "/a" contains "1"
@@ -107,46 +137,4 @@ Feature: Objects
       Then GET "/b" returns "same"
       When I DELETE "/b"
       And I GET "/b"
-      Then the status is 404
-
-  Rule: Details of HTTP
-
-    Scenario: GET of an object that doesn't exist
-      When I GET "/a"
-      Then the status is 404
-
-    Scenario: The query string is ignored
-      When I PUT "hello" to "/a?one=1"
-      Then GET "/a?two=2" returns "hello"
-
-    Scenario: HEAD returns the headers without the body
-      When I PUT "hello" to "/a" with headers:
-        | Content-Type | text/plain |
-      And I HEAD "/a"
-      Then the status is 200
-      And the header "Content-Type" is "text/plain"
-      And the header "Content-Length" is "5"
-      And the body is empty
-
-    Scenario: Last-Modified is the time of the PUT
-      Given the object "/a" contains "hello"
-      When I GET "/a"
-      Then the header "Last-Modified" is within 5 seconds of now
-
-    Scenario: Objects don't accept POST
-      When I POST "hello" to "/a"
-      Then the status is 405
-
-  Rule: Object size is limited
-
-    Scenario: A body of exactly the limit is accepted
-      Given a running server with "--max-object-size 1024"
-      When I PUT 1024 bytes to "/a"
-      Then the status is 201
-
-    Scenario: A body over the limit is refused
-      Given a running server with "--max-object-size 1024"
-      When I PUT 1025 bytes to "/a"
-      Then the status is 413
-      When I GET "/a"
       Then the status is 404

@@ -29,17 +29,22 @@ pub enum Body {
 
 impl Metadata {
     pub fn new(headers: StoredHeaders, body: &[u8], modified: SystemTime) -> Self {
-        let modified_millis = modified
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
-        Self {
+        let mut metadata = Self {
             etag: etag(&headers, body),
             headers,
-            modified_millis,
+            modified_millis: 0,
             body: Body::Whole {
                 length: body.len() as u64,
             },
-        }
+        };
+        metadata.set_modified(modified);
+        metadata
+    }
+
+    pub fn set_modified(&mut self, modified: SystemTime) {
+        self.modified_millis = modified
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
     }
 
     pub fn modified(&self) -> SystemTime {

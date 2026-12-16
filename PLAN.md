@@ -41,20 +41,24 @@ the same thing back. Several servers form a Raft cluster with automatic failover
   `rel=canonical` when it describes an object.
 - A deleted object appears as `204` with a `Tombstone` header.
 - At the end of the feed: `204`, with a `next` link that can be retried.
-- `Long-Poll: true` holds the request open until there is a change.
+- `Long-Poll: true` holds the request open until there is a change. After 50 seconds, or
+  when the server stops, it answers like the end of the feed, and the client can retry.
 - `404` if the collection has never had children and `/foo` doesn't exist. If only
-  `/foo` exists, the collection is empty: `204`.
+  `/foo` exists, the collection is empty: `204`. The root `/` always exists.
+- `GET /foo/?list` returns `{"name": "/foo/name", ...}` without deleted objects. It has
+  a `next` link too, so a reader can start from a listing and follow changes from there.
+- Feeds and listings are sent with `Cache-Control: no-store`.
+- `PUT` and `DELETE` on a collection get `405`.
 - `POST /foo/` creates an object with a generated name and returns it as
-  `rel=canonical`.
+  `rel=canonical` and in `Location`.
 
 ### Left out on purpose
 
 - stashdb3's `/^` metadata paths and `/^/dump`. No data path is reserved; admin and
   cluster traffic get their own port.
-- Re-encoding to suit `Accept-Encoding`, because it breaks "exactly what you PUT".
-- `If-Modified-Since` and `If-Unmodified-Since`. Their one-second resolution makes them
-  unreliable; use ETags.
 - WebDAV `LOCK`/`UNLOCK`, which stashdb3 listed as todos but never implemented.
+
+Features that may come later are in `BACKLOG.md`.
 
 ## Stack
 
@@ -90,29 +94,31 @@ Three nodes survive one failure. Two nodes survive none.
 1. **Skeleton (done).** Crate, CI, Cucumber harness, and stashdb3's tests as feature files.
 2. **Objects (done)** on one node, with crash safety and the size limit. All writes go through
    one "apply command" interface.
-3. **Collections.** Feed, tombstones, listing, `POST`, long polling.
-4. **Raft with one member.** Every scenario stays green.
+3. **Collections (done).** Feed, tombstones, listing, `POST`, long polling.
+4. **Raft with one member (done).** Every scenario stays green.
 5. **Three nodes.** Elections, proxying, failover. Benchmark body sizes against
    election timeouts and settle the defaults.
 6. **Snapshots and membership.** Adding, removing and replacing nodes.
-7. **Hardening.** TLS, bearer auth, metrics, backup, fault tests with `turmoil`.
+7. **Hardening.** TLS, bearer auth, metrics, backup, fault tests with `turmoil`, caching
+   headers for objects, paging of large listings, and removal of old tombstones (they are
+   kept forever until then).
 
 ## Old bugs to guard against
 
 | Bug | Where | Guarded by |
 |---|---|---|
-| Revision counter restarts at 0 with the server | stashdb3 | `collections.feature` |
-| Revisions written in base 10 on save, base 36 on delete | stashdb3 | `collections.feature` |
-| `GET /a/` returns items from `/b/` | stashdb3 | `collections.feature` |
-| ETag from `GET` never matches `If-None-Match` | stashdb3 | `conditional_requests.feature` |
-| Response sent before the write is stored | stashdb3 | `durability.feature` |
-| Overwriting an object leaks its old body | stashdb3 | `src/store.rs` tests |
-| Interrupted upload saved as a success | stashdb4 | `tests/uploads.rs` |
+| Revision counter restarts at 0 with the server | stashdb3 | `4_collections/change_feed.feature` |
+| Revisions written in base 10 on save, base 36 on delete | stashdb3 | `4_collections/deletions.feature` |
+| `GET /a/` returns items from `/b/` | stashdb3 | `4_collections/contents.feature` |
+| ETag from `GET` never matches `If-None-Match` | stashdb3 | `3_conditional_requests/conditional_reads.feature` |
+| Response sent before the write is stored | stashdb3 | `5_operations/durability.feature` |
+| Overwriting an object leaks its old body | stashdb3 | `src/store.rs::replaced_bodies_are_not_kept` |
+| Interrupted upload saved as a success | stashdb4 | `2_objects/uploads.feature` |
 
 ## Tests
 
-- `tests/features/*.feature` is the readable specification. It runs against the real
-  executable over HTTP.
+- `tests/features` is the documentation and the specification. It runs against the real
+  executable over HTTP. `DOCUMENTING.md` has the principles.
 - Features that aren't implemented yet are tagged `@pending` and skipped. Each step of
   the plan removes the tag from the features it delivers.
 
@@ -120,4 +126,5 @@ Three nodes survive one failure. Two nodes survive none.
 cargo test                                     # everything that should pass
 cargo test --test cucumber                     # only the feature files
 STASHDB_PENDING=1 cargo test --test cucumber   # include pending features
+STASHDB_SLOW=1 cargo test                      # include scenarios tagged @slow, like CI
 ```
