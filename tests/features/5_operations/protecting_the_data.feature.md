@@ -8,6 +8,13 @@ The log doesn't grow forever. It is cleaned up after 10,000 changes or 256 MiB, 
 [`large_bodies_dont_pile_up_in_the_log`](../../../src/raft/mod.rs). The file doesn't shrink,
 and may be larger than that: reserve 1 GB for it, or 4 GB if you allow objects of 64 MiB.
 
+Both files begin with a header that says what they are, so the server never takes another file for one
+of its own. The first 8 bytes are `\x89stashdb`, the next 4 are `data` or `log` with a space, and
+then comes the version of the format, a number of 4 bytes with the most significant one first. Use
+`head -c 16 stashdb.redb | xxd` to see it. After 4,096 bytes follows a database of
+[redb](https://www.redb.org), so its tools can only read the file without the header. See
+[`files_begin_with_the_header`](../../../src/disk.rs).
+
 These are the rules for a single server. Never restore a server of a cluster from a copy, see
 [When servers fail](../6_clusters/when_servers_fail.feature.md).
 
@@ -39,6 +46,14 @@ goes back far enough. See
 * And the data is marked as written by a different version
 * And I try to start the server
 * Then the server has exited with an error mentioning `different version`
+
+### Scenario: A file that isn't from stashdb
+
+* Given a running server
+* When the server is told to stop
+* And the objects are replaced by a file of another program
+* And I try to start the server
+* Then the server has exited with an error mentioning `it isn't a stashdb file`
 
 ### Scenario: Data without its log
 

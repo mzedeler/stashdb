@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::condition::Condition;
-use crate::disk;
+use crate::disk::{self, Kind};
 use crate::object::Metadata;
 use crate::snapshot::{Snapshot, replace};
 use crate::target::collection_of;
@@ -51,9 +51,6 @@ pub(crate) const NUMBERS: TableDefinition<&str, u64> = TableDefinition::new("num
 const REVISION: &str = "revision";
 /// Is 1 after a collection has disappeared along with its last tombstone.
 const HAS_FORGOTTEN: &str = "has forgotten";
-/// Which version of this layout the file uses.
-const FORMAT: &str = "format";
-const CURRENT_FORMAT: u64 = 6;
 /// Where in the Raft log the store is. Has at most one row.
 pub(crate) const POSITION: TableDefinition<(), &[u8]> = TableDefinition::new("position");
 /// Which log the store belongs to. Has at most one row, and isn't part of snapshots.
@@ -232,7 +229,7 @@ impl Store {
     /// Opens the store in an existing directory, creating it if it's empty.
     pub fn open(directory: &Path) -> anyhow::Result<Self> {
         let file = directory.join("stashdb.redb");
-        let database = disk::open(&file, CACHE_SIZE)
+        let database = disk::open(&file, Kind::Data, CACHE_SIZE)
             .with_context(|| format!("can't open the database {}", file.display()))?;
         // A new file can disappear in a power failure unless its directory is synced.
         File::open(directory)?.sync_all()?;
@@ -242,19 +239,7 @@ impl Store {
             news: broadcast::Sender::new(NEWS_CAPACITY),
         };
         let transaction = store.begin()?;
-        let is_new = transaction.list_tables()?.next().is_none();
-        {
-            let mut numbers = transaction.open_table(NUMBERS)?;
-            if is_new {
-                numbers.insert(FORMAT, CURRENT_FORMAT)?;
-            }
-            let format = numbers.get(FORMAT)?.map(|format| format.value());
-            anyhow::ensure!(
-                format == Some(CURRENT_FORMAT),
-                "{} was written by a different version of stashdb, which this one can't read",
-                file.display()
-            );
-        }
+        transaction.open_table(NUMBERS)?;
         transaction.open_table(OBJECTS)?;
         transaction.open_table(BODIES)?;
         transaction.open_table(TOMBSTONES)?;
@@ -944,22 +929,6 @@ mod tests {
             let (metadata, _) = store.get("/a", |_| false).unwrap().unwrap();
             assert_eq!(metadata.modified_millis(), to_millis(now));
         }
-    }
-
-    #[test]
-    fn files_of_another_format_are_refused() {
-        let directory = TempDir::new().unwrap();
-        let store = Store::open(directory.path()).unwrap();
-        let transaction = store.begin().unwrap();
-        transaction
-            .open_table(NUMBERS)
-            .unwrap()
-            .insert(FORMAT, CURRENT_FORMAT + 1)
-            .unwrap();
-        transaction.commit().unwrap();
-        drop(store);
-        let error = Store::open(directory.path()).err().unwrap().to_string();
-        assert!(error.contains("different version"), "{error}");
     }
 
     /// Objects on several levels, some on top of a collection.

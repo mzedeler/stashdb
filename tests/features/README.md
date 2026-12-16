@@ -71,7 +71,7 @@ chapters in order, or pick what you need.
 
 ```sh
 cargo test                                     # everything, except for slow scenarios
-STASHDB_SLOW=1 cargo test                      # everything, like CI
+STASHDB_SLOW=1 cargo test                      # everything
 cargo test --test cucumber                     # only the scenarios
 cargo test --test cucumber -- --name 'tombstone'   # scenarios with a name that matches
 ```

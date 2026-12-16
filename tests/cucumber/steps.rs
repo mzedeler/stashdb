@@ -106,17 +106,16 @@ async fn try_to_start_second(world: &mut World) {
 
 #[when("the data is marked as written by a different version")]
 async fn other_version(world: &mut World) {
-    const NUMBERS: redb::TableDefinition<&str, u64> = redb::TableDefinition::new("numbers");
-    let database = redb::Database::open(world.data_dir().join("stashdb.redb")).unwrap();
-    let transaction = database.begin_write().unwrap();
-    let previous = transaction
-        .open_table(NUMBERS)
-        .unwrap()
-        .insert("format", 1_000_000)
-        .unwrap()
-        .map(|format| format.value());
-    assert!(previous.is_some(), "the format is stored somewhere else");
-    transaction.commit().unwrap();
+    let path = world.data_dir().join("stashdb.redb");
+    let mut data = std::fs::read(&path).unwrap();
+    assert!(data.starts_with(b"\x89stashdb"), "the file has no header");
+    data[12..16].copy_from_slice(&1_000_000_u32.to_be_bytes());
+    std::fs::write(path, data).unwrap();
+}
+
+#[when("the objects are replaced by a file of another program")]
+async fn foreign_file(world: &mut World) {
+    std::fs::write(world.data_dir().join("stashdb.redb"), [b'x'; 10_000]).unwrap();
 }
 
 #[when("the log is removed")]

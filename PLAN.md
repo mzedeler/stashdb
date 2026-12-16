@@ -115,6 +115,8 @@ Dependencies are added in the step that first needs them.
 16. `--forget-other-servers` makes one node the only member by adding an entry to its log that
     nobody has agreed to. It also gives the log a new instance ID, so the old members and this one
     refuse each other's requests.
+17. Both database files begin with a header of 4 KiB that has a magic constant and the version of the
+    format. redb gets the rest of the file, by way of its `StorageBackend`. See `src/disk.rs`.
 
 Three nodes survive one failure. Two nodes survive none.
 
@@ -139,7 +141,7 @@ remains the default.
 
 ## Steps
 
-1. **Skeleton (done).** Crate, CI, Cucumber harness, and stashdb3's tests as feature files.
+1. **Skeleton (done).** Crate, Cucumber harness, and stashdb3's tests as feature files.
 2. **Objects (done)** on one node, with crash safety and the size limit. All writes go through
    one "apply command" interface.
 3. **Collections (done).** Feed, tombstones, listing, `POST`, long polling.
@@ -176,7 +178,7 @@ remains the default.
   `nothing_is_lost_when_the_power_fails` in `src/store.rs`.
 - `tests/network.rs` runs clusters on a real network in Linux network namespaces: slow connections,
   lost packets, and pulled cables. It is left out where namespaces aren't allowed, unless
-  `STASHDB_NETWORK=1` is set, as in CI. On Ubuntu, they may need
+  `STASHDB_NETWORK=1` is set. On Ubuntu, they may need
   `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
 - Features that aren't implemented yet are tagged `@pending` and skipped. Each step of
   the plan removes the tag from the features it delivers.
@@ -185,5 +187,5 @@ remains the default.
 cargo test                                     # everything that should pass
 cargo test --test cucumber                     # only the feature files
 STASHDB_PENDING=1 cargo test --test cucumber   # include pending features
-STASHDB_SLOW=1 cargo test                      # include scenarios tagged @slow, like CI
+STASHDB_SLOW=1 cargo test                      # include scenarios tagged @slow
 ```
