@@ -1,0 +1,4 @@
+/target
+/data
+# Earlier implementations: separate repositories, and one contains a secret.
+/previous
