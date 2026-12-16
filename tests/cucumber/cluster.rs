@@ -1,0 +1,351 @@
+//! Several servers that work together, and things that can happen to them.
+
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
+
+use cucumber::{given, then, when};
+use tokio::time::{Instant, sleep};
+
+use crate::server::{Failure, Server};
+use crate::world::World;
+
+/// Longer than it takes to elect a leader.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[derive(Debug)]
+pub struct Cluster {
+    directory: PathBuf,
+    addresses: BTreeMap<u64, String>,
+    servers: BTreeMap<u64, Server>,
+    /// The server that requests are sent to.
+    current: u64,
+    /// The server that something has happened to.
+    victim: Option<u64>,
+    is_frozen: bool,
+}
+
+/// An address that other servers can be told about before it is used.
+fn free_address() -> String {
+    // Below the range that the system picks ports from, and different for every process.
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let offset = std::process::id() as u16 % 100 * 100;
+    loop {
+        let port = 20000 + (offset + NEXT.fetch_add(1, Ordering::Relaxed)) % 12000;
+        let address = format!("127.0.0.1:{port}");
+        if TcpListener::bind(&address).is_ok() {
+            return address;
+        }
+    }
+}
+
+impl Cluster {
+    fn new(directory: PathBuf, size: u64) -> Self {
+        Self {
+            directory,
+            addresses: (1..=size).map(|number| (number, free_address())).collect(),
+            servers: BTreeMap::new(),
+            current: 1,
+            victim: None,
+            is_frozen: false,
+        }
+    }
+
+    fn data_dir(&self, number: u64) -> PathBuf {
+        self.directory.join(number.to_string())
+    }
+
+    async fn try_start(&mut self, number: u64) -> Result<(), Failure> {
+        let servers: Vec<_> = self
+            .addresses
+            .iter()
+            .map(|(number, address)| format!("{number}={address}"))
+            .collect();
+        let options = [
+            "--cluster",
+            &servers.join(","),
+            "--server",
+            &number.to_string(),
+        ]
+        .map(str::to_owned);
+        let server = Server::start(&self.data_dir(number), &options, &[]).await?;
+        self.servers.insert(number, server);
+        Ok(())
+    }
+
+    async fn start(&mut self, number: u64) {
+        if let Err(failure) = self.try_start(number).await {
+            panic!("server {number} didn't start: {}", failure.stderr);
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.servers[&self.current].url
+    }
+
+    /// What a server thinks is the leader.
+    async fn opinion(&self, number: u64) -> Option<u64> {
+        let url = format!("http://{}/status", self.addresses[&number]);
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let status = client.get(url).send().await.ok()?.bytes().await.ok()?;
+        let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        status["leader"].as_u64()
+    }
+
+    /// Servers that are running.
+    fn healthy(&self) -> Vec<u64> {
+        let is_healthy = |number: &u64| !self.is_frozen || Some(*number) != self.victim;
+        self.servers.keys().copied().filter(is_healthy).collect()
+    }
+
+    /// The leader that all healthy servers agree on. Waits until they do.
+    async fn leader(&self) -> u64 {
+        let deadline = Instant::now() + PATIENCE;
+        let healthy = self.healthy();
+        loop {
+            let mut opinions = Vec::new();
+            for number in &healthy {
+                opinions.push(self.opinion(*number).await);
+            }
+            if let Some(leader) = opinions[0]
+                && healthy.contains(&leader)
+                && opinions.iter().all(|opinion| *opinion == Some(leader))
+            {
+                return leader;
+            }
+            assert!(Instant::now() < deadline, "no leader: {opinions:?}");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn other_than_leader(&self) -> u64 {
+        let leader = self.leader().await;
+        let mut others = self.healthy().into_iter();
+        others.find(|number| *number != leader).unwrap()
+    }
+
+    /// Does something bad to a server, and makes requests go to another one.
+    async fn harm(&mut self, number: u64, how: &str) {
+        self.victim = Some(number);
+        match how {
+            "killed" => self.servers.remove(&number).unwrap().kill().await,
+            "told to stop" => {
+                let status = self.servers.remove(&number).unwrap().stop().await;
+                assert!(status.success(), "the server stopped with {status}");
+            }
+            "frozen" => {
+                self.servers[&number].signal("STOP").await;
+                self.is_frozen = true;
+            }
+            _ => panic!("no server can be {how}"),
+        }
+        self.current = self.healthy()[0];
+    }
+
+    fn victim(&self) -> u64 {
+        self.victim.expect("nothing has happened to any server")
+    }
+}
+
+impl World {
+    fn cluster(&mut self) -> &mut Cluster {
+        self.cluster.as_mut().expect("there is no cluster")
+    }
+
+    fn cluster_dir(&self) -> PathBuf {
+        let data_dir = self.data_dir();
+        data_dir.parent().map(Path::to_owned).unwrap()
+    }
+}
+
+#[given(regex = r"^a cluster of (\d+) servers$")]
+async fn cluster(world: &mut World, size: u64) {
+    let mut cluster = Cluster::new(world.cluster_dir(), size);
+    for number in 1..=size {
+        cluster.start(number).await;
+    }
+    cluster.leader().await;
+    world.cluster = Some(cluster);
+}
+
+#[given(regex = r"^a cluster of (\d+) servers, of which only the first (\d+) have been started$")]
+async fn incomplete_cluster(world: &mut World, size: u64, started: u64) {
+    let mut cluster = Cluster::new(world.cluster_dir(), size);
+    for number in 1..=started {
+        cluster.start(number).await;
+    }
+    world.cluster = Some(cluster);
+}
+
+#[when(regex = r"^server (\d+) is started$")]
+async fn start_server(world: &mut World, number: u64) {
+    world.cluster().start(number).await;
+}
+
+#[when(regex = r"^I use server (\d+)$")]
+async fn use_server(world: &mut World, number: u64) {
+    world.cluster().current = number;
+}
+
+#[when("I use the leader")]
+async fn use_leader(world: &mut World) {
+    let cluster = world.cluster();
+    cluster.current = cluster.leader().await;
+}
+
+#[when("I use a server that doesn't lead")]
+async fn use_follower(world: &mut World) {
+    let cluster = world.cluster();
+    cluster.current = cluster.other_than_leader().await;
+}
+
+#[when("I use that server")]
+async fn use_victim(world: &mut World) {
+    let cluster = world.cluster();
+    cluster.current = cluster.victim();
+}
+
+#[when(regex = r"^the leader is (killed|told to stop|frozen)$")]
+async fn harm_leader(world: &mut World, how: String) {
+    let cluster = world.cluster();
+    let leader = cluster.leader().await;
+    cluster.harm(leader, &how).await;
+}
+
+#[when(regex = r"^a server that doesn't lead is (killed|told to stop|frozen)$")]
+async fn harm_follower(world: &mut World, how: String) {
+    let cluster = world.cluster();
+    let number = cluster.other_than_leader().await;
+    cluster.harm(number, &how).await;
+}
+
+#[when(regex = r"^server (\d+) is killed$")]
+async fn harm_server(world: &mut World, number: u64) {
+    world.cluster().harm(number, "killed").await;
+}
+
+#[when("all servers are killed and started again")]
+async fn restart_all(world: &mut World) {
+    let cluster = world.cluster();
+    let numbers: Vec<u64> = cluster.servers.keys().copied().collect();
+    for server in std::mem::take(&mut cluster.servers).into_values() {
+        server.kill().await;
+    }
+    for number in numbers {
+        cluster.start(number).await;
+    }
+}
+
+#[when("that server is started again")]
+async fn revive(world: &mut World) {
+    let cluster = world.cluster();
+    cluster.start(cluster.victim()).await;
+}
+
+#[when("that server is thawed")]
+async fn thaw(world: &mut World) {
+    let cluster = world.cluster();
+    cluster.servers[&cluster.victim()].signal("CONT").await;
+    cluster.is_frozen = false;
+}
+
+#[when("that server is started again without its data")]
+async fn lose_data(world: &mut World) {
+    let cluster = world.cluster();
+    let number = cluster.victim();
+    std::fs::remove_dir_all(cluster.data_dir(number)).unwrap();
+    let failure = match cluster.try_start(number).await {
+        Err(failure) => failure,
+        // It stops when it hears from the others.
+        Ok(()) => cluster.servers.remove(&number).unwrap().exit().await,
+    };
+    world.failure = Some(failure);
+}
+
+#[when(regex = r"^I try to use its data for a cluster of (\d+) servers$")]
+async fn single_to_cluster(world: &mut World, size: u64) {
+    let mut cluster = Cluster::new(world.cluster_dir(), size);
+    std::fs::rename(world.data_dir(), cluster.data_dir(1)).unwrap();
+    world.failure = cluster.try_start(1).await.err();
+}
+
+#[when("another server leads")]
+#[then("another server leads")]
+async fn another_leads(world: &mut World) {
+    let cluster = world.cluster();
+    assert_ne!(cluster.leader().await, cluster.victim());
+}
+
+#[then(regex = r#"^GET "([^"]*)" returns "([^"]*)" on every server$"#)]
+async fn get_everywhere(world: &mut World, path: String, body: String) {
+    for number in world.cluster().healthy() {
+        world.cluster().current = number;
+        world.get(&path).await;
+        let reply = world.reply();
+        assert_eq!(
+            (reply.status.as_u16(), reply.text()),
+            (200, body.clone()),
+            "server {number}"
+        );
+    }
+}
+
+#[then(regex = r#"^the feed of "([^"]*)" is the same on every server$"#)]
+async fn same_feed(world: &mut World, collection: String) {
+    let mut feeds = Vec::new();
+    for number in world.cluster().healthy() {
+        world.cluster().current = number;
+        let feed: Vec<_> = world
+            .read_feed(&collection)
+            .await
+            .into_iter()
+            .map(|reply| {
+                let headers = ["Revision", "ETag", "Last-Modified", "Tombstone"]
+                    .map(|name| reply.header(name).map(str::to_owned));
+                (reply.link("canonical"), headers, reply.body)
+            })
+            .collect();
+        feeds.push(feed);
+    }
+    assert!(!feeds[0].is_empty(), "there is nothing in the feed");
+    assert!(feeds.iter().all(|feed| *feed == feeds[0]), "{feeds:?}");
+}
+
+/// More than the log keeps, so that a server that was away needs a copy of everything.
+#[when(regex = r#"^(\d+) objects of (\d+) MiB are stored in "([^"]*)"$"#)]
+async fn store_large_objects(world: &mut World, count: usize, size: usize, collection: String) {
+    for number in 1..=count {
+        let body = vec![number as u8; size << 20];
+        let path = format!("{collection}{number}");
+        world.send("PUT", &path, &Vec::new(), body).await;
+        assert!(
+            world.reply().status.is_success(),
+            "{}",
+            world.reply().text()
+        );
+    }
+}
+
+#[then(regex = r#"^"([^"]*)" contains (\d+) objects of (\d+) MiB$"#)]
+async fn large_objects_are_there(world: &mut World, collection: String, count: usize, size: usize) {
+    // Copying everything takes longer than requests wait.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        world.get(&collection).await;
+        if world.reply().status.is_success() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the server never caught up");
+    }
+    for number in 1..=count {
+        world.get(&format!("{collection}{number}")).await;
+        let body = &world.reply().body;
+        assert!(*body == vec![number as u8; size << 20], "object {number}");
+    }
+}

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -15,6 +16,7 @@ const PATIENCE: Duration = Duration::from_secs(10);
 pub struct Server {
     process: Child,
     pub url: String,
+    errors: JoinHandle<String>,
 }
 
 /// What a server left behind when it failed to start.
@@ -62,6 +64,7 @@ impl Server {
             Some(url) => Ok(Self {
                 process,
                 url: url.to_owned(),
+                errors,
             }),
             None => Err(Failure {
                 status: wait(&mut process).await,
@@ -76,6 +79,21 @@ impl Server {
     }
 
     pub async fn stop_with(mut self, signal: &str) -> ExitStatus {
+        self.signal(signal).await;
+        wait(&mut self.process).await
+    }
+
+    /// Waits for a server that stops by itself.
+    pub async fn exit(mut self) -> Failure {
+        let status = wait(&mut self.process).await;
+        Failure {
+            status,
+            stderr: self.errors.await.unwrap(),
+        }
+    }
+
+    /// Sends a signal that doesn't end the server.
+    pub async fn signal(&self, signal: &str) {
         let pid = self.process.id().expect("the server has already exited");
         let sent = Command::new("kill")
             .args([&format!("-{signal}"), &pid.to_string()])
@@ -83,7 +101,6 @@ impl Server {
             .await
             .unwrap();
         assert!(sent.success(), "can't send a signal to the server");
-        wait(&mut self.process).await
     }
 
     /// Ends the server abruptly with SIGKILL, like a crash would.

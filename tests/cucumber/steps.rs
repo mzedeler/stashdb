@@ -32,9 +32,10 @@ fn large_body(size: usize, seed: usize) -> Vec<u8> {
     body
 }
 
-/// The rows of a step's table. Every step that asks for them must have one.
+/// The rows of a step's table, without the heading. Every step that asks for them must have
+/// one.
 fn rows(step: &Step) -> &[Vec<String>] {
-    &step.table.as_ref().expect("this step needs a table").rows
+    &step.table.as_ref().expect("this step needs a table").rows[1..]
 }
 
 /// Request headers from a table. `{etag}` stands for the ETag remembered earlier.

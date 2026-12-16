@@ -6,16 +6,16 @@ use std::fs::File;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::Context;
 use axum::body::Bytes;
 use redb::{
-    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
-    WriteTransaction,
+    Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 use tokio::sync::broadcast;
+use uuid::Uuid;
 
 use crate::condition::Condition;
 use crate::object::Metadata;
@@ -196,7 +196,8 @@ impl Store {
     /// The log that the store belongs to, if that has been decided.
     pub fn log(&self) -> anyhow::Result<Option<Uuid>> {
         let transaction = self.database.begin_read()?;
-        let log = transaction.open_table(LOG)?.get(())?;
+        let table = transaction.open_table(LOG)?;
+        let log = table.get(())?;
         Ok(log.map(|log| Uuid::from_u128(log.value())))
     }
 

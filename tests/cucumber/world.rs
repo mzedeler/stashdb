@@ -10,6 +10,7 @@ use reqwest::{Client, Method, StatusCode};
 use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
+use crate::cluster::Cluster;
 use crate::connection::Upload;
 use crate::server::{Failure, Server};
 
@@ -59,6 +60,8 @@ pub struct World {
     options: Vec<String>,
     pub environment: Vec<(String, String)>,
     server: Option<Server>,
+    /// Used instead of `server` in scenarios about several servers.
+    pub cluster: Option<Cluster>,
     /// The exit of a server that was told to stop in the background.
     pub stopping: Option<JoinHandle<ExitStatus>>,
     pub failure: Option<Failure>,
@@ -96,6 +99,7 @@ impl World {
             options: Vec::new(),
             environment: Vec::new(),
             server: None,
+            cluster: None,
             stopping: None,
             failure: None,
             exit: None,
@@ -142,6 +146,9 @@ impl World {
     }
 
     pub fn url(&self) -> &str {
+        if let Some(cluster) = &self.cluster {
+            return cluster.url();
+        }
         &self.server.as_ref().expect("the server isn't running").url
     }
 

@@ -51,6 +51,7 @@ struct App {
 
 impl Server {
     pub async fn bind(config: &Config) -> anyhow::Result<Self> {
+        let cluster = config.cluster()?;
         let listener = TcpListener::bind(config.listen)
             .await
             .with_context(|| format!("can't listen on {}", config.listen))?;
@@ -62,7 +63,7 @@ impl Server {
         })
         .await??;
         let store = Arc::new(store);
-        let node = Node::start(&config.data_dir, Arc::clone(&store)).await?;
+        let node = Node::start(&config.data_dir, Arc::clone(&store), cluster.as_ref()).await?;
         Ok(Self {
             listener,
             app: Arc::new(App {
@@ -129,8 +130,14 @@ impl<E: Into<anyhow::Error>> From<E> for Error {
 
 fn consensus(error: raft::Error) -> Error {
     match error {
-        raft::Error::NoLeader => Error::refused(StatusCode::SERVICE_UNAVAILABLE),
-        raft::Error::Internal(error) => Error::Internal(error),
+        raft::Error::NoLeader => Error::Refused(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Nothing was changed, because the cluster isn't ready. Try again later".to_owned(),
+        ),
+        raft::Error::Unknown => Error::Refused(
+            StatusCode::GATEWAY_TIMEOUT,
+            "The change may have been made, but it couldn't be confirmed".to_owned(),
+        ),
     }
 }
 
@@ -503,7 +510,7 @@ mod tests {
     async fn a_long_poll_ends_when_nothing_happens() {
         let directory = TempDir::new().unwrap();
         let store = Arc::new(Store::open(directory.path()).unwrap());
-        let node = Node::start(directory.path(), Arc::clone(&store)).await;
+        let node = Node::start(directory.path(), Arc::clone(&store), None).await;
         let app = App {
             store,
             node: Arc::new(node.unwrap()),

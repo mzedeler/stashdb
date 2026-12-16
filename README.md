@@ -1,7 +1,8 @@
 # stashdb
 
 An HTTP server that stores what you `PUT` to a path, and returns exactly the same thing when
-you `GET` it. Paths that end in `/` are collections, which tell what has changed.
+you `GET` it. Paths that end in `/` are collections, which tell what has changed. Several
+servers can form a cluster that survives the failure of one of them.
 
 ```sh
 cargo run --release -- --data-dir /tmp/stash

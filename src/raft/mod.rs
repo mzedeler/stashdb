@@ -1,177 +1,645 @@
 //! Consensus. Every change to the store goes through a replicated log, also when there is
 //! only one server. Nothing outside this module knows about openraft.
+//!
+//! Every server of a cluster has all data. One of them leads, and decides about the order of
+//! changes. The others pass changes on to it, and ask it how far they must have come to
+//! answer a read.
 
 mod log;
 mod network;
+mod service;
 mod state;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
+use openraft::alias::LogIdOf;
 use openraft::async_runtime::WatchReceiver;
-use openraft::errors::{ClientWriteError, LinearizableReadError, RaftError};
-use openraft::{BasicNode, Config, ReadPolicy, SnapshotPolicy};
-use tokio::task::{JoinHandle, spawn_blocking};
+use openraft::errors::{ClientWriteError, RaftError};
+use openraft::raft::linearizable_read::Linearizer;
+use openraft::{Config, Instant as _, ReadPolicy, SnapshotPolicy};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::{Mutex, watch};
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use uuid::Uuid;
 
-use self::log::Log;
-use self::network::NoPeers;
+use self::log::{Log, Size};
+use self::network::{CallError, Peers};
+use self::service::Service;
 use self::state::State;
+use crate::config::Cluster;
+use crate::snapshot;
 use crate::store::{Command, Outcome, Store};
 
 openraft::declare_raft_types!(
     /// The types that make up our kind of Raft.
-    pub Types: D = Command, R = Outcome
+    pub Types: D = Command, R = Outcome, Node = Member
 );
 
 type Raft = openraft::Raft<Types, State>;
+type LogId = LogIdOf<Types>;
 
-/// The number of the only member, until there can be more.
-const THIS_NODE: u64 = 1;
+/// The log is cleaned up when it is larger than this. Entries contain whole bodies, so
+/// counting entries isn't enough.
+const LARGEST_LOG: Size = Size {
+    entries: 10_000,
+    bytes: 256 * 1024 * 1024,
+};
 
-/// The log is cleaned up after this many entries...
-const LOG_ENTRIES: u64 = 10_000;
-/// ...or this many bytes, whichever comes first. Entries contain whole bodies, so counting
-/// entries isn't enough.
-const LOG_BYTES: u64 = 256 * 1024 * 1024;
+// A server that hasn't heard from the leader for an election timeout tries to take over.
+const HEARTBEAT: Duration = Duration::from_millis(250);
+const SHORTEST_ELECTION_TIMEOUT: Duration = Duration::from_millis(1000);
+const LONGEST_ELECTION_TIMEOUT: Duration = Duration::from_millis(2000);
 
-/// How long to wait for the data to be ready after starting.
+/// How long requests wait for a leader. Enough for a few elections.
+const ELECTING: Duration = Duration::from_secs(10);
+/// How long to wait for a majority to store a change.
+const STORING: Duration = Duration::from_secs(30);
+/// How long to wait for a majority to confirm who leads.
+const CONFIRMING: Duration = Duration::from_secs(2);
+/// How long a server that stops tries to hand over the leadership.
+const HANDING_OVER: Duration = Duration::from_secs(3);
+/// How long a single server takes to start at most.
 const RECOVERY: Duration = Duration::from_secs(60);
 
-/// This server's part in the cluster.
-pub struct Node {
-    raft: Raft,
-    cleaner: JoinHandle<()>,
+/// Between attempts to do something that has failed.
+const PAUSE: Duration = Duration::from_millis(50);
+
+/// What the cluster knows about each server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Member {
+    /// Which log the server had when the cluster was formed. A server that has lost its data
+    /// has forgotten what it voted for and promised to keep. If it took part as if nothing
+    /// had happened, changes could be lost, so it must not pass for the old one.
+    instance: Uuid,
+}
+
+impl Member {
+    fn recipient(&self, server: u64) -> String {
+        format!("{server}/{}", self.instance)
+    }
+}
+
+/// What a server tells about itself.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    server: u64,
+    instance: Uuid,
+    /// Whether the server has joined a cluster.
+    joined: bool,
+    servers: Vec<u64>,
+    leader: Option<u64>,
+    term: u64,
+    applied: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// This server isn't the leader, so it can't answer.
+    /// Nothing has been changed, because there is no leader that a majority agrees on.
     #[error("there is no leader")]
     NoLeader,
-    #[error(transparent)]
-    Internal(anyhow::Error),
+    /// The change may have been made, or may still be made.
+    #[error("the outcome is unknown")]
+    Unknown,
+}
+
+/// The result of one attempt to change something.
+#[derive(Debug, Serialize, Deserialize)]
+enum Attempt {
+    Done(Outcome),
+    /// Nothing happened, so it's safe to try again.
+    NotLeading,
+    Unknown,
+}
+
+/// What a server needs to know before it can answer a read.
+#[derive(Debug, Serialize, Deserialize)]
+enum ReadPoint {
+    /// The store must contain at least these entries.
+    At {
+        first: LogId,
+        committed: Option<LogId>,
+    },
+    NotLeading,
+}
+
+/// This server's part in the cluster.
+pub struct Node {
+    core: Arc<Core>,
+    /// Stopped when this is dropped.
+    _tasks: JoinSet<()>,
+}
+
+struct Core {
+    server: u64,
+    instance: Uuid,
+    raft: Raft,
+    peers: Peers,
+    /// Why this server can't go on.
+    failure: watch::Sender<Option<String>>,
 }
 
 impl Node {
-    /// Starts taking part in consensus, and waits until the store is up to date.
-    pub async fn start(data_dir: &Path, store: Arc<Store>) -> anyhow::Result<Self> {
-        Self::start_with(data_dir, store, LOG_BYTES).await
+    /// Starts taking part in consensus. A single server is up to date when this returns. A
+    /// cluster may still have to elect a leader.
+    pub async fn start(
+        data_dir: &Path,
+        store: Arc<Store>,
+        cluster: Option<&Cluster>,
+    ) -> anyhow::Result<Self> {
+        Self::start_with(data_dir, store, cluster, LARGEST_LOG).await
     }
 
     async fn start_with(
         data_dir: &Path,
         store: Arc<Store>,
-        log_bytes: u64,
+        cluster: Option<&Cluster>,
+        largest_log: Size,
     ) -> anyhow::Result<Self> {
-        let data_dir = data_dir.to_owned();
-        let state = State::new(store);
-        let (log, state) = spawn_blocking(move || {
-            let log = Log::open(&data_dir)?;
-            check_consistency(&log, &state)?;
-            anyhow::Ok((log, state))
+        let server = cluster.map_or(1, |cluster| cluster.server);
+        let addresses = match cluster {
+            Some(cluster) => cluster.addresses.clone(),
+            None => BTreeMap::from([(server, String::new())]),
+        };
+        let listener = match cluster {
+            Some(_) => {
+                let address = &addresses[&server];
+                let listener = TcpListener::bind(address)
+                    .await
+                    .with_context(|| format!("can't listen on {address} for the cluster"))?;
+                Some(listener)
+            }
+            None => None,
+        };
+
+        let log = spawn_blocking({
+            let (data_dir, store) = (data_dir.to_owned(), Arc::clone(&store));
+            move || {
+                snapshot::remove_leftovers(&data_dir)?;
+                let log = Log::open(&data_dir)?;
+                check_consistency(&log, &store)?;
+                anyhow::Ok(log)
+            }
         })
         .await??;
 
         let config = Config {
             cluster_name: "stashdb".to_owned(),
-            election_timeout_min: 1000,
-            election_timeout_max: 2000,
-            heartbeat_interval: 250,
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(LOG_ENTRIES),
-            // The store itself is the snapshot, so nothing is gained by keeping entries
-            // that are in it already.
-            max_in_snapshot_log_to_keep: 0,
+            heartbeat_interval: HEARTBEAT.as_millis() as u64,
+            election_timeout_min: SHORTEST_ELECTION_TIMEOUT.as_millis() as u64,
+            election_timeout_max: LONGEST_ELECTION_TIMEOUT.as_millis() as u64,
+            enable_pre_vote: Some(true),
+            // The log is cleaned up by `clean_up`, which also looks at the number of bytes.
+            snapshot_policy: SnapshotPolicy::Never,
+            max_in_snapshot_log_to_keep: u64::MAX,
             ..Config::default()
         };
-        let config = Arc::new(config.validate()?);
-        let raft = Raft::new(THIS_NODE, config, NoPeers, log.clone(), state).await?;
-        if !raft.is_initialized().await? {
-            let members = BTreeMap::from([(THIS_NODE, BasicNode::default())]);
-            raft.initialize(members).await?;
-        }
-        raft.wait_for_recovery(Some(RECOVERY))
-            .await
-            .context("the data wasn't ready in time")?;
-
-        let cleaner = tokio::spawn({
-            let raft = raft.clone();
-            async move {
-                loop {
-                    log.exceeds(log_bytes).await;
-                    // After a snapshot, openraft removes the entries that are in it.
-                    if raft.trigger().snapshot().await.is_err() {
-                        return;
-                    }
-                }
-            }
+        let peers = Peers::new(addresses);
+        let raft = Raft::new(
+            server,
+            Arc::new(config.validate()?),
+            peers.clone(),
+            log.clone(),
+            State::new(store),
+        )
+        .await?;
+        let core = Arc::new(Core {
+            server,
+            instance: log.instance(),
+            raft,
+            peers,
+            failure: watch::Sender::new(None),
         });
-        Ok(Self { raft, cleaner })
+        let mut tasks = JoinSet::new();
+
+        let joined = core.raft.is_initialized().await?;
+        if joined {
+            core.check_servers()?;
+        }
+        if let Some(listener) = listener {
+            let router = service::router(Service {
+                core: Arc::clone(&core),
+                data_dir: data_dir.to_owned(),
+                receiving: Mutex::new(()),
+            });
+            let listener = axum::serve::ListenerExt::tap_io(listener, |connection| {
+                let _ = connection.set_nodelay(true);
+            });
+            tasks.spawn(async {
+                let _ = axum::serve(listener, router).await;
+            });
+            if !joined {
+                let core = Arc::clone(&core);
+                tasks.spawn(async move { core.form_cluster().await });
+            }
+        } else {
+            if !joined {
+                core.initialize(BTreeMap::from([(server, core.member())]))
+                    .await?;
+            }
+            core.raft
+                .wait_for_recovery(Some(RECOVERY))
+                .await
+                .context("the data wasn't ready in time")?;
+        }
+
+        tasks.spawn(clean_up(core.raft.clone(), log, largest_log));
+        Ok(Self {
+            core,
+            _tasks: tasks,
+        })
     }
 
-    /// Carries out a change. When this returns, the change is permanent and visible.
+    /// Carries out a change. When this returns, the change is permanent, and visible on
+    /// every server.
     pub async fn submit(&self, command: Command) -> Result<Outcome, Error> {
-        match self.raft.client_write(command).await {
-            Ok(response) => Ok(response.data),
-            Err(RaftError::APIError(
-                ClientWriteError::ForwardToLeader(_) | ClientWriteError::LogEntryDiscarded(_),
-            )) => Err(Error::NoLeader),
-            Err(error) => Err(Error::Internal(error.into())),
+        let deadline = Instant::now() + ELECTING;
+        loop {
+            let leader = self.core.leader(deadline).await?;
+            let attempt = if leader == self.core.server {
+                self.core.submit_here(command.clone()).await
+            } else {
+                self.core.submit_to(leader, command.clone()).await
+            };
+            match attempt {
+                Attempt::Done(outcome) => return Ok(outcome),
+                Attempt::Unknown => return Err(Error::Unknown),
+                Attempt::NotLeading => sleep(PAUSE).await,
+            }
         }
     }
 
-    /// Makes sure that reading from the store gives the latest data. Without this, a
-    /// leader that has been replaced without knowing it could return old data.
+    /// Makes sure that reading from the store gives the latest data. Without this, a server
+    /// that has lost contact with the others could return old data.
     pub async fn catch_up(&self) -> Result<(), Error> {
-        match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
-            Ok(_) => Ok(()),
-            Err(RaftError::APIError(
-                LinearizableReadError::ForwardToLeader(_)
-                | LinearizableReadError::QuorumNotEnough(_),
-            )) => Err(Error::NoLeader),
-            Err(error) => Err(Error::Internal(error.into())),
+        let core = &self.core;
+        let deadline = Instant::now() + ELECTING;
+        loop {
+            let leader = core.leader(deadline).await?;
+            let point = if leader == core.server {
+                core.read_here().await
+            } else {
+                core.read_from(leader).await
+            };
+            match point {
+                ReadPoint::At { first, committed } => {
+                    let linearizer = Linearizer::<Types>::new(leader, first, committed, None);
+                    let patience = deadline.saturating_duration_since(Instant::now());
+                    return match linearizer.try_await_ready(&core.raft, Some(patience)).await {
+                        Ok(Ok(_)) => Ok(()),
+                        _ => Err(Error::NoLeader),
+                    };
+                }
+                ReadPoint::NotLeading => sleep(PAUSE).await,
+            }
         }
     }
 
     /// Waits until something goes so wrong that the server has to be restarted, such as a
     /// full disk.
     pub async fn failure(&self) -> anyhow::Error {
-        let mut metrics = self.raft.metrics();
+        let mut metrics = self.core.raft.metrics();
+        let mut failure = self.core.failure.subscribe();
         loop {
             if let Err(error) = &metrics.borrow_and_update().running_state {
                 return error.clone().into();
             }
-            if metrics.changed().await.is_err() {
-                return anyhow::anyhow!("consensus has stopped");
+            if let Some(reason) = failure.borrow_and_update().as_ref() {
+                return anyhow::anyhow!("{reason}");
+            }
+            tokio::select! {
+                result = metrics.changed() => if result.is_err() {
+                    return anyhow::anyhow!("consensus has stopped");
+                },
+                _ = failure.changed() => {}
             }
         }
     }
 
+    /// Stops taking part. If this server leads, it lets another one take over first, so that
+    /// nobody has to wait for an election.
     pub async fn stop(&self) {
-        self.cleaner.abort();
+        self.core.hand_over().await;
         // Only fails if it has stopped already.
-        let _ = self.raft.shutdown().await;
+        let _ = self.core.raft.shutdown().await;
     }
 }
 
-/// The log and the store depend on each other, so a server must not start with one of
-/// them missing or restored from a different backup.
-fn check_consistency(log: &Log, state: &State) -> anyhow::Result<()> {
-    let applied = state.read_position()?.applied.map(|id| id.index);
-    let contents = log.contents()?;
-    if let Some(applied) = applied {
-        anyhow::ensure!(
-            contents.last.is_some_and(|last| last.index >= applied),
-            "the log is missing or older than the data"
-        );
+impl Core {
+    fn member(&self) -> Member {
+        Member {
+            instance: self.instance,
+        }
     }
-    if let Some(purged) = contents.purged {
+
+    fn status(&self) -> Status {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        Status {
+            server: self.server,
+            instance: self.instance,
+            joined: metrics.membership_config.log_id().is_some(),
+            servers: self.peers.servers().collect(),
+            leader: metrics.current_leader,
+            term: metrics.current_term,
+            applied: metrics.last_applied.map(|id| id.index),
+        }
+    }
+
+    /// Whether a request is meant for this server.
+    fn is_me(&self, recipient: &str) -> bool {
+        if recipient == self.member().recipient(self.server) {
+            return true;
+        }
+        tracing::warn!("got a request that was meant for server {recipient}");
+        let same_number = recipient
+            .split_once('/')
+            .is_some_and(|(server, _)| server == self.server.to_string());
+        if same_number && !self.status().joined {
+            self.fail("the cluster has already been formed, and this server's data is missing");
+        }
+        false
+    }
+
+    fn fail(&self, reason: &str) {
+        self.failure.send_replace(Some(reason.to_owned()));
+    }
+
+    async fn initialize(&self, members: BTreeMap<u64, Member>) -> anyhow::Result<()> {
+        Ok(self.raft.initialize(members).await?)
+    }
+
+    /// The servers can't be changed yet, so the configuration has to match what was used when
+    /// the cluster was formed.
+    fn check_servers(&self) -> anyhow::Result<()> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        let members: Vec<u64> = metrics
+            .membership_config
+            .nodes()
+            .map(|(server, _)| *server)
+            .collect();
+        let configured: Vec<u64> = self.peers.servers().collect();
         anyhow::ensure!(
-            applied.is_some_and(|applied| applied >= purged.index),
-            "the data is missing or older than the log"
+            members.contains(&self.server) && members == configured,
+            "the data belongs to a cluster of servers {members:?}, but the configuration says \
+             {configured:?}. Changing the servers of a cluster is not supported yet"
         );
+        Ok(())
+    }
+
+    /// Forms a new cluster. All servers have to be there, because the cluster remembers which
+    /// data each of them has. The one with the lowest number does it, and the others wait.
+    async fn form_cluster(&self) {
+        if self.peers.servers().min() != Some(self.server) {
+            return;
+        }
+        tracing::info!("waiting for the other servers to form a cluster");
+        loop {
+            let mut members = BTreeMap::from([(self.server, self.member())]);
+            for server in self.peers.servers().filter(|server| *server != self.server) {
+                let Ok(status) = self.peers.status(server).await else {
+                    continue;
+                };
+                if status.server != server || status.servers != self.status().servers {
+                    tracing::warn!("server {server} has a different configuration");
+                    continue;
+                }
+                if status.joined {
+                    self.fail(
+                        "the cluster has already been formed, and this server's data is missing",
+                    );
+                    return;
+                }
+                members.insert(
+                    server,
+                    Member {
+                        instance: status.instance,
+                    },
+                );
+            }
+            if members.len() == self.peers.servers().count() {
+                if let Err(error) = self.initialize(members).await {
+                    self.fail(&format!("can't form a cluster: {error:#}"));
+                }
+                return;
+            }
+            sleep(HEARTBEAT).await;
+        }
+    }
+
+    /// Waits until there is a leader.
+    async fn leader(&self, deadline: Instant) -> Result<u64, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::NoLeader);
+        }
+        let mut metrics = self.raft.metrics();
+        let leader = timeout_at(deadline, async {
+            loop {
+                if let Some(leader) = metrics.borrow_and_update().current_leader {
+                    return Some(leader);
+                }
+                metrics.changed().await.ok()?;
+            }
+        });
+        leader.await.ok().flatten().ok_or(Error::NoLeader)
+    }
+
+    /// Whether a majority has answered lately. A leader without one can't store anything, but
+    /// doesn't know whether it has been replaced.
+    fn has_majority(&self) -> bool {
+        if self.peers.servers().count() == 1 {
+            return true;
+        }
+        let metrics = self.raft.metrics();
+        let acknowledged = metrics.borrow_watched().last_quorum_acked;
+        acknowledged.is_some_and(|time| time.elapsed() < LONGEST_ELECTION_TIMEOUT)
+    }
+
+    async fn submit_here(&self, mut command: Command) -> Attempt {
+        if !self.has_majority() {
+            return Attempt::NotLeading;
+        }
+        command.set_time(SystemTime::now());
+        match timeout(STORING, self.raft.client_write(command)).await {
+            Ok(Ok(response)) => Attempt::Done(response.data),
+            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
+                Attempt::NotLeading
+            }
+            Err(_) | Ok(Err(RaftError::APIError(ClientWriteError::LogEntryDiscarded(_)))) => {
+                Attempt::Unknown
+            }
+            // This server is stopping, or can't go on. The change may be in the log already.
+            Ok(Err(error)) => {
+                tracing::warn!("a change was interrupted: {error}");
+                Attempt::Unknown
+            }
+        }
+    }
+
+    async fn submit_to(&self, leader: u64, command: Command) -> Attempt {
+        let Some(member) = self.find(leader) else {
+            return Attempt::NotLeading;
+        };
+        let call = self
+            .peers
+            .call(leader, &member, "/v1/submit", command, STORING + PAUSE);
+        tokio::select! {
+            answer = call => match answer {
+                Ok(attempt) => attempt,
+                Err(CallError::NotSent(_)) => Attempt::NotLeading,
+                Err(CallError::NoAnswer(_)) => Attempt::Unknown,
+                Err(error @ CallError::Refused(..)) => {
+                    tracing::warn!("{error}");
+                    Attempt::Unknown
+                }
+            },
+            () = self.replaced(leader) => Attempt::Unknown,
+        }
+    }
+
+    async fn read_here(&self) -> ReadPoint {
+        let confirmation = self.raft.get_read_linearizer(ReadPolicy::ReadIndex);
+        match timeout(CONFIRMING, confirmation).await {
+            Ok(Ok(linearizer)) => ReadPoint::At {
+                first: *linearizer.noop_log_id(),
+                committed: linearizer.committed().copied(),
+            },
+            // Includes a leader that is stopping. Soon there will be another one.
+            Err(_) | Ok(Err(_)) => ReadPoint::NotLeading,
+        }
+    }
+
+    async fn read_from(&self, leader: u64) -> ReadPoint {
+        let Some(member) = self.find(leader) else {
+            return ReadPoint::NotLeading;
+        };
+        let call = self
+            .peers
+            .call(leader, &member, "/v1/read", (), CONFIRMING + PAUSE);
+        tokio::select! {
+            answer = call => answer.unwrap_or(ReadPoint::NotLeading),
+            () = self.replaced(leader) => ReadPoint::NotLeading,
+        }
+    }
+
+    fn find(&self, server: u64) -> Option<Member> {
+        let metrics = self.raft.metrics();
+        let metrics = metrics.borrow_watched();
+        metrics
+            .membership_config
+            .membership()
+            .get_node(&server)
+            .copied()
+    }
+
+    /// Waits until another server leads. Then the old leader may never answer.
+    async fn replaced(&self, leader: u64) {
+        let mut metrics = self.raft.metrics();
+        loop {
+            let current = metrics.borrow_and_update().current_leader;
+            if current.is_some_and(|current| current != leader) {
+                // The answer may be on its way.
+                return sleep(HEARTBEAT).await;
+            }
+            if metrics.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    async fn hand_over(&self) {
+        let mut metrics = self.raft.metrics();
+        let successor = {
+            let metrics = metrics.borrow_watched();
+            if metrics.current_leader != Some(self.server) {
+                return;
+            }
+            // The one that has the most.
+            let replication = metrics.replication.iter().flatten();
+            replication
+                .filter(|(server, _)| **server != self.server)
+                .max_by_key(|(_, matching)| **matching)
+                .map(|(server, _)| *server)
+        };
+        let Some(successor) = successor else {
+            return;
+        };
+        if self
+            .raft
+            .trigger()
+            .transfer_leader(successor)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let _ = timeout(HANDING_OVER, async {
+            loop {
+                let leader = metrics.borrow_and_update().current_leader;
+                if leader.is_some_and(|leader| leader != self.server) {
+                    return;
+                }
+                if metrics.changed().await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+}
+
+/// Keeps the log from growing forever. Half of it is kept, so that a server that has been
+/// away for a moment can catch up without copying everything.
+async fn clean_up(raft: Raft, log: Log, largest: Size) {
+    let keep = Size {
+        entries: largest.entries / 2,
+        bytes: largest.bytes / 2,
+    };
+    loop {
+        log.exceeds(largest).await;
+        let surplus = spawn_blocking({
+            let log = log.clone();
+            move || log.surplus(keep)
+        });
+        let Ok(Ok(Some(surplus))) = surplus.await else {
+            continue;
+        };
+        // Only what is in a snapshot can be removed. The store itself is the snapshot.
+        if raft.trigger().snapshot().await.is_err() {
+            return;
+        }
+        let wait = raft.wait(Some(Duration::from_secs(5)));
+        let snapshot = wait.metrics(
+            |metrics| metrics.snapshot.is_some_and(|id| id.index >= surplus),
+            "a snapshot of what will be removed",
+        );
+        if snapshot.await.is_ok() && raft.trigger().purge_log(surplus).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The log and the store depend on each other, so a server must not start with one of them
+/// missing.
+fn check_consistency(log: &Log, store: &Store) -> anyhow::Result<()> {
+    match store.log()? {
+        Some(expected) => anyhow::ensure!(
+            expected == log.instance(),
+            "the log is missing or belongs to other data"
+        ),
+        None => {
+            anyhow::ensure!(
+                log.contents()?.purged.is_none(),
+                "the data is missing, and the log doesn't go back far enough to restore it"
+            );
+            store.set_log(log.instance())?;
+        }
     }
     Ok(())
 }
@@ -186,6 +654,7 @@ mod tests {
     use super::*;
     use crate::condition::Condition;
     use crate::object::{Metadata, StoredHeaders};
+    use crate::snapshot::Snapshot;
 
     struct Builder;
 
@@ -239,9 +708,13 @@ mod tests {
 
     #[tokio::test]
     async fn large_bodies_dont_pile_up_in_the_log() {
+        let limit = Size {
+            entries: 1000,
+            bytes: 1024 * 1024,
+        };
         let directory = tempfile::tempdir().unwrap();
         let store = open(&directory);
-        let node = Node::start_with(directory.path(), Arc::clone(&store), 1024 * 1024)
+        let node = Node::start_with(directory.path(), Arc::clone(&store), None, limit)
             .await
             .unwrap();
         for round in 0..40 {
@@ -260,7 +733,7 @@ mod tests {
 
         // Everything is still there after the entries are gone.
         let store = open(&directory);
-        let node = Node::start(directory.path(), Arc::clone(&store))
+        let node = Node::start(directory.path(), Arc::clone(&store), None)
             .await
             .unwrap();
         assert_eq!(body(&store, "/a"), Some(vec![39; 256 * 1024]));
@@ -274,7 +747,7 @@ mod tests {
     async fn entries_are_applied_after_the_data_was_lost() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(&directory);
-        let node = Node::start(directory.path(), Arc::clone(&store))
+        let node = Node::start(directory.path(), Arc::clone(&store), None)
             .await
             .unwrap();
         node.submit(put("/a", vec![1])).await.unwrap();
@@ -283,7 +756,7 @@ mod tests {
         std::fs::remove_file(directory.path().join("stashdb.redb")).unwrap();
 
         let store = open(&directory);
-        let _node = Node::start(directory.path(), Arc::clone(&store))
+        let _node = Node::start(directory.path(), Arc::clone(&store), None)
             .await
             .unwrap();
         assert_eq!(body(&store, "/a"), Some(vec![1]));
@@ -293,14 +766,17 @@ mod tests {
     async fn refuses_to_start_without_the_log() {
         let directory = tempfile::tempdir().unwrap();
         let store = open(&directory);
-        let node = Node::start(directory.path(), Arc::clone(&store))
+        let node = Node::start(directory.path(), Arc::clone(&store), None)
             .await
             .unwrap();
         node.submit(put("/a", vec![1])).await.unwrap();
         stop(node).await;
         std::fs::remove_file(directory.path().join("log.redb")).unwrap();
 
-        let error = Node::start(directory.path(), store).await.err().unwrap();
+        let error = Node::start(directory.path(), store, None)
+            .await
+            .err()
+            .unwrap();
         assert!(error.to_string().contains("the log is missing"), "{error}");
     }
 
@@ -327,6 +803,32 @@ mod tests {
         let (applied, _) = state.applied_state().await.unwrap();
         assert_eq!(applied, snapshot.meta.last_log_id);
         assert_eq!(applied.unwrap().index, 7);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_survives_being_sent() {
+        let (source_directory, target_directory) =
+            (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let source = open(&source_directory);
+        source
+            .apply(&[put("/a", vec![1]), put("/b/c", vec![])], &position(7))
+            .unwrap();
+        let mut sent = Vec::new();
+        source.snapshot().unwrap().send(&mut sent).unwrap();
+
+        // If the connection breaks, nothing is installed and nothing is left behind.
+        for size in [0, 1, sent.len() / 2, sent.len() - 1] {
+            assert!(Snapshot::receive(target_directory.path(), &sent[..size]).is_err());
+        }
+        let received = Snapshot::receive(target_directory.path(), &sent[..]).unwrap();
+        assert_eq!(received.position().unwrap(), Some(position(7)));
+        let target = open(&target_directory);
+        target.install(&received).unwrap();
+        assert_eq!(body(&target, "/a"), Some(vec![1]));
+        assert_eq!(body(&target, "/b/c"), Some(vec![]));
+        drop(received);
+        let files = std::fs::read_dir(target_directory.path()).unwrap();
+        assert_eq!(files.count(), 1);
     }
 
     fn position(index: u64) -> Vec<u8> {

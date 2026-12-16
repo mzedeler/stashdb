@@ -67,7 +67,7 @@ Features that may come later are in `BACKLOG.md`.
 | HTTP | `axum` on `tokio` |
 | Raft | `openraft` 0.10, pinned and kept inside one module (pre-1.0 API) |
 | Raft log and state | `redb` |
-| Node-to-node | `axum` + `reqwest` + `rustls`, on a separate port |
+| Node-to-node | `axum` and `hyper-util`, on a separate port. `rustls` comes with step 7 |
 | Tests | `cucumber`, `proptest`, `turmoil`, `tempfile` |
 
 Dependencies are added in the step that first needs them.
@@ -75,19 +75,46 @@ Dependencies are added in the step that first needs them.
 ## Cluster design
 
 1. A single server is a one-member cluster, so there is only one write path.
-2. Any node accepts requests. Followers proxy to the leader.
+2. Any node accepts requests. Followers pass the command on to the leader, not the HTTP request,
+   so conditions, headers and limits are handled in one way. `503` means that nothing was done,
+   `504` that the outcome is unknown.
 3. The leader picks timestamps and `POST` names before proposing a write. The revision
    counter is part of the replicated state.
 4. Object metadata records how the body is stored. Today that is always "whole"; later
    it can be "split into chunks" without an API change or a data migration.
 5. Total bytes of uploads in flight are capped at 256 MiB, because bodies are buffered
    whole. Further uploads wait.
-6. Log cleanup goes by bytes as well as by number of entries.
-7. Reads are confirmed with a majority by default.
+6. Log cleanup goes by bytes as well as by number of entries. A follower that needs older
+   entries gets a snapshot, which is a consistent copy of the store.
+7. Reads are confirmed with a majority. A follower asks the leader how far it has to be, waits
+   until it is, and answers from its own copy.
 8. redb runs in "quick repair" mode. Commits are a little slower, but a server that
    crashed starts at once instead of reading its whole database first.
 
+9. Every log has a random instance ID, which is part of the membership. A node that has lost its
+   data gets another ID, and refuses to take part, because it has forgotten its votes.
+10. The node with the lowest number forms the cluster, once it has reached all others.
+11. A leader that stops hands over to a follower first.
+
 Three nodes survive one failure. Two nodes survive none.
+
+### Timing
+
+Heartbeats are sent every 250 ms. An election starts after 1 to 2 seconds of silence. Measured
+with three nodes on one machine and a shared disk, so networks aren't taken into account:
+
+| Event | Result |
+|---|---|
+| Leader killed | writes continue after about 3 s |
+| Leader told to stop | writes continue after less than 0.1 s |
+| `PUT` of 1 kB | 270/s with one client, 5,400/s with 64 |
+| `GET` of 1 kB | 1,900/s with one client, 10,600/s with 64 |
+| 4 clients storing 16 MiB each | 50 MiB/s; small writes wait up to 1.5 s |
+| 4 clients storing 64 MiB each | 40 MiB/s; small writes wait up to 9 s |
+| Memory during the latter | about 1.5 GB |
+
+Even bodies of 64 MiB caused no elections. They make everybody else wait, though, so 16 MiB
+remains the default.
 
 ## Steps
 
@@ -96,9 +123,10 @@ Three nodes survive one failure. Two nodes survive none.
    one "apply command" interface.
 3. **Collections (done).** Feed, tombstones, listing, `POST`, long polling.
 4. **Raft with one member (done).** Every scenario stays green.
-5. **Three nodes.** Elections, proxying, failover. Benchmark body sizes against
-   election timeouts and settle the defaults.
-6. **Snapshots and membership.** Adding, removing and replacing nodes.
+5. **Three nodes (done).** Elections, forwarding, failover, and snapshots for nodes that were away
+   for long. The cluster port has no protection until step 7.
+6. **Membership.** Adding, removing and replacing nodes, and making a cluster of a single server
+   with data.
 7. **Hardening.** TLS, bearer auth, metrics, backup, fault tests with `turmoil`, caching
    headers for objects, paging of large listings, and removal of old tombstones (they are
    kept forever until then).
@@ -107,13 +135,13 @@ Three nodes survive one failure. Two nodes survive none.
 
 | Bug | Where | Guarded by |
 |---|---|---|
-| Revision counter restarts at 0 with the server | stashdb3 | `4_collections/change_feed.feature` |
-| Revisions written in base 10 on save, base 36 on delete | stashdb3 | `4_collections/deletions.feature` |
-| `GET /a/` returns items from `/b/` | stashdb3 | `4_collections/contents.feature` |
-| ETag from `GET` never matches `If-None-Match` | stashdb3 | `3_conditional_requests/conditional_reads.feature` |
-| Response sent before the write is stored | stashdb3 | `5_operations/durability.feature` |
+| Revision counter restarts at 0 with the server | stashdb3 | [The change feed](tests/features/4_collections/change_feed.feature.md) |
+| Revisions written in base 10 on save, base 36 on delete | stashdb3 | [Deletions](tests/features/4_collections/deletions.feature.md) |
+| `GET /a/` returns items from `/b/` | stashdb3 | [What a collection contains](tests/features/4_collections/contents.feature.md) |
+| ETag from `GET` never matches `If-None-Match` | stashdb3 | [Conditional reads](tests/features/3_conditional_requests/conditional_reads.feature.md) |
+| Response sent before the write is stored | stashdb3 | [Durability](tests/features/5_operations/durability.feature.md) |
 | Overwriting an object leaks its old body | stashdb3 | `src/store.rs::replaced_bodies_are_not_kept` |
-| Interrupted upload saved as a success | stashdb4 | `2_objects/uploads.feature` |
+| Interrupted upload saved as a success | stashdb4 | [Uploads](tests/features/2_objects/uploads.feature.md) |
 
 ## Tests
 

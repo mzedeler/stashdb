@@ -15,7 +15,7 @@ use crate::store::{self, Store};
 
 /// The state of the store at one moment. Costs nothing to make, because the database
 /// keeps old versions for as long as somebody reads them.
-pub type Snapshot = store::Snapshot;
+pub type Snapshot = crate::snapshot::Snapshot;
 
 #[derive(Clone)]
 pub struct State {

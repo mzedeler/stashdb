@@ -416,15 +416,12 @@ fn write<T: Serialize>(
 }
 
 /// Removes entries and returns their size.
-fn remove(
-    transaction: &WriteTransaction,
-    range: impl RangeBounds<u64>,
-) -> anyhow::Result<Size> {
+fn remove(transaction: &WriteTransaction, range: impl RangeBounds<u64>) -> anyhow::Result<Size> {
     let range = (range.start_bound().cloned(), range.end_bound().cloned());
     let mut removed = Size::default();
     let mut entries = transaction.open_table(ENTRIES)?;
     let mut summaries = transaction.open_table(SUMMARIES)?;
-    for summary in summaries.extract_from_if(range, |_, _| true)? {
+    for summary in summaries.extract_if(range, |_, _| true)? {
         let (index, summary) = summary?;
         let (_, bytes): (LogId, u64) = decode(summary.value())?;
         entries.remove(index.value())?;

@@ -4,7 +4,10 @@
 //! skipped unless `STASHDB_PENDING=1` is set. Scenarios tagged `@slow` take up to a minute
 //! or need a lot of memory, and are skipped unless `STASHDB_SLOW=1` is set.
 
+mod cluster;
 mod connection;
+mod markdown;
+mod parser;
 mod server;
 mod steps;
 mod world;
@@ -28,7 +31,8 @@ async fn main() {
     let run_pending = is_set("STASHDB_PENDING");
     let run_slow = is_set("STASHDB_SLOW");
 
-    let report = World::cucumber()
+    let report = World::cucumber::<&str>()
+        .with_parser(parser::MarkdownParser)
         .fail_on_skipped() // a step without a definition is a mistake, not a pass
         .max_concurrent_scenarios(16)
         .filter_run(FEATURES, move |feature, rule, scenario| {
