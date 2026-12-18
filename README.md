@@ -15,3 +15,7 @@ curl -i http://127.0.0.1:3000/notes/1
 - [DOCUMENTING.md](DOCUMENTING.md): how the documentation is written and kept correct.
 - [PLAN.md](PLAN.md): the design, the reasons behind it, and what comes next.
 - [BACKLOG.md](BACKLOG.md): features for later.
+
+## License
+
+[MIT](LICENSE)

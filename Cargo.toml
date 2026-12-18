@@ -1,6 +1,7 @@
 [package]
 name = "stashdb"
-version = "0.1.0"
+version = "2.0.0"
+license = "MIT"
 edition = "2024"
 rust-version = "1.90"
 description = "An HTTP data store: PUT something to a path and GET exactly the same thing back"
