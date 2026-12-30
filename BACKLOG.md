@@ -1,6 +1,19 @@
 # Backlog
 
-Features for later, in no particular order. None of them has a place in `PLAN.md` yet.
+Features for later, in no particular order. `ARCHITECTURE.md` describes what there is.
+
+## Access control and encryption for clients
+
+TLS and bearer tokens at the address in `--listen`. The servers of a cluster can encrypt what they send
+each other already.
+
+## Metrics
+
+## Backup
+
+Copying the data while the server is running.
+
+## Caching headers for objects
 
 ## CORS
 

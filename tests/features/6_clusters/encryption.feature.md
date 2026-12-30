@@ -77,6 +77,10 @@ It gets no data, and the others don't count it.
 * When server 3 is started with files from another authority
 * And I PUT `hello` to `/a`
 * Then the status is 503
+* When server 3 is told to stop
+* Then stderr mentions `no encrypted connection`
+* When server 1 is told to stop
+* Then stderr mentions `no encrypted connection`
 
 `@slow`
 

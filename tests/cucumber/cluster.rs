@@ -748,3 +748,30 @@ async fn refuses_unencrypted(world: &mut World, number: u64) {
     let answer = ask(reqwest::Client::builder().no_proxy(), url).await;
     assert!(answer.is_err(), "{answer:?}");
 }
+
+#[when(regex = r"^server (\d+) is told to stop$")]
+async fn stop_one(world: &mut World, number: u64) {
+    let server = world.cluster().servers.remove(&number).unwrap();
+    world.exit = Some(server.stop().await);
+}
+
+/// Version 2.0.0 used other paths for the requests between servers.
+#[when(regex = r"^a server with version 2\.0\.0 asks server (\d+) for its vote$")]
+async fn old_version_asks(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let status = cluster.status(number).await.unwrap();
+    let recipient = format!("{number}/{}", status["instance"].as_str().unwrap());
+    let request = cluster
+        .internal_client(number)
+        .build()
+        .unwrap()
+        .post(cluster.internal_url(number) + "/v1/vote")
+        .header("stashdb-recipient", recipient);
+    let response = request.send().await.unwrap();
+    let reply = Reply {
+        status: response.status(),
+        headers: response.headers().clone(),
+        body: response.bytes().await.unwrap().to_vec(),
+    };
+    world.receive(reply);
+}

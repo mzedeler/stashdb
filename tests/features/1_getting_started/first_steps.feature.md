@@ -15,7 +15,8 @@ curl -i http://127.0.0.1:3000/notes/
 There are two kinds of paths:
 
 - `/notes/1` doesn't end in a slash, so it is an **object**: something that you store.
-- `/notes/` ends in a slash, so it is a **collection**: the changes to the objects in it.
+- `/notes/` ends in a slash, so it is a **collection**: the changes to the objects in it. It is like a
+  directory, but appears by itself when there is something in it.
 
 ## Background:
 

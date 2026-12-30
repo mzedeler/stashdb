@@ -232,6 +232,12 @@ async fn upload(world: &mut World, step: &Step, method: String, body: String, pa
     world.send(&method, &path, &headers, body.into()).await;
 }
 
+#[when(regex = r#"^I PUT "([^"]*)" to a path with (\d+) collections above it$"#)]
+async fn put_deep_down(world: &mut World, body: String, depth: usize) {
+    let path = "/c".repeat(depth) + "/a";
+    world.send("PUT", &path, &Headers::new(), body.into()).await;
+}
+
 #[when(regex = r#"^I PUT every possible byte to "([^"]*)"(?: with headers:)?$"#)]
 async fn put_every_byte(world: &mut World, step: &Step, path: String) {
     let headers = headers(world, step);
@@ -625,6 +631,12 @@ async fn body_is(world: &mut World, body: String) {
     assert_eq!(world.reply().text(), body);
 }
 
+#[then(regex = r#"^the body contains "([^"]*)"$"#)]
+async fn body_contains(world: &mut World, text: String) {
+    let body = world.reply().text();
+    assert!(body.contains(&text), "{body}");
+}
+
 #[then("the body is empty")]
 async fn body_is_empty(world: &mut World) {
     assert_eq!(world.reply().text(), "");
@@ -759,7 +771,8 @@ async fn objects_intact(world: &mut World, count: usize, collection: String) {
     }
 }
 
-/// Reads a feed as pairs of path and body. Tombstones are not expected.
+/// Reads a feed as pairs of path and body, which is empty for collections. Tombstones are not
+/// expected.
 async fn feed(world: &mut World, collection: &str) -> Vec<(String, String)> {
     world
         .read_feed(collection)

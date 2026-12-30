@@ -498,7 +498,7 @@ impl Core {
         };
         let call = self
             .peers
-            .call(leader, &member, "/v1/submit", command, STORING + PAUSE);
+            .call(leader, &member, "/v2/submit", command, STORING + PAUSE);
         tokio::select! {
             answer = call => match answer {
                 Ok(attempt) => attempt,
@@ -531,7 +531,7 @@ impl Core {
         };
         let call = self
             .peers
-            .call(leader, &member, "/v1/read", (), CONFIRMING + PAUSE);
+            .call(leader, &member, "/v2/read", (), CONFIRMING + PAUSE);
         tokio::select! {
             answer = call => answer.unwrap_or(ReadPoint::NotLeading),
             () = self.replaced(leader) => ReadPoint::NotLeading,
@@ -865,6 +865,10 @@ mod tests {
         let (applied, _) = state.applied_state().await.unwrap();
         assert_eq!(applied, snapshot.meta.last_log_id);
         assert_eq!(applied.unwrap().index, 7);
+        // Collections are included.
+        let outcomes = target.apply(&[put("/b", vec![3])], &position(8)).unwrap();
+        let path = "/b/".to_owned();
+        assert_eq!(outcomes, [Outcome::Conflict { path }]);
     }
 
     #[tokio::test]
@@ -888,6 +892,10 @@ mod tests {
         target.install(&received).unwrap();
         assert_eq!(body(&target, "/a"), Some(vec![1]));
         assert_eq!(body(&target, "/b/c"), Some(vec![]));
+        // Collections are included.
+        let outcomes = target.apply(&[put("/b", vec![3])], &position(8)).unwrap();
+        let path = "/b/".to_owned();
+        assert_eq!(outcomes, [Outcome::Conflict { path }]);
         drop(received);
         let files = std::fs::read_dir(target_directory.path()).unwrap();
         assert_eq!(files.count(), 1);

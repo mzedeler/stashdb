@@ -1,7 +1,8 @@
 # Feature: Paths
 
-No path is reserved, and every path can be used for an object, except that those ending in
-`/` are collections.
+No path is reserved, and every path can be used for an object, with two exceptions: those ending in
+`/` are collections, and [a name is either an object or a
+collection](../4_collections/contents.feature.md).
 
 Unusual cases, such as `%` without digits after it, are covered by the tests in
 [`src/target.rs`](../../../src/target.rs).
@@ -43,6 +44,7 @@ UTF-8.
   | Path   | Body |
   |--------|------|
   | /a%2Fb | 1    |
+  | /a/    |      |
 
 ## Rule: Slashes are never merged
 
@@ -68,3 +70,18 @@ right place. See also [`urls_never_start_with_two_slashes`](../../../src/target.
 * Then the body is `1`
 * When I follow the `next` link
 * Then the body is `2`
+
+## Rule: An object can be in up to 100 collections
+
+Everything above an object can come into being together with it, so there has to be a limit. More
+levels get `400`.
+
+### Scenario: As deep as possible
+
+* When I PUT `hello` to a path with 100 collections above it
+* Then the status is 201
+
+### Scenario: Too deep
+
+* When I PUT `hello` to a path with 101 collections above it
+* Then the status is 400

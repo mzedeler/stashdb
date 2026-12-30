@@ -8,7 +8,7 @@ somebody who has never seen stashdb, and run against the real server. The index 
 
 1. **Every behaviour that a user can see has a scenario.** Change the scenarios together with
    the code. Documentation that isn't tested goes stale.
-2. **Only describe what works now.** Plans belong in `PLAN.md` and `BACKLOG.md`. When a missing
+2. **Only describe what works now.** Plans belong in `BACKLOG.md`. When a missing
    feature may surprise the reader, say so and refer to the backlog.
 3. **Explain first, then show.** The text says what a feature is for, how to use it and why it
    works that way. The scenarios show exactly what happens. Don't repeat them in prose.

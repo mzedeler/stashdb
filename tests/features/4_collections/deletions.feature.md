@@ -53,12 +53,37 @@ is either an object or a tombstone for a path, never both.
 * Then the status is 204
 * And there is no header `Tombstone`
 
-## Rule: A collection doesn't disappear with its objects
+## Rule: Collections leave a tombstone too
 
-Otherwise its readers would miss the last deletions. It exists until its last tombstone is
-removed.
+A collection is gone when nothing is left in it. The feed of the one above it tells.
 
-### Scenario: A collection still exists when everything in it has been deleted
+### Scenario: The last object is deleted
+
+* Given the object `/a/b/c` contains `1`
+* And the object `/a/d` contains `2`
+* When I read the feed of `/a/` to the end
+* And I DELETE `/a/b/c`
+* And I follow the `next` link
+* Then the status is 204
+* And the header `Tombstone` is `/a/b/`
+* And the `canonical` link is `/a/b/`
+
+### Scenario: A collection comes back
+
+* Given the object `/a/b/c` contains `1`
+* When I DELETE `/a/b/c`
+* And the object `/a/b/d` contains `2`
+* Then the feed of `/a/` is:
+  | Path  | Body |
+  |-------|------|
+  | /a/b/ |      |
+
+## Rule: The feed of a collection stays longer than its objects
+
+Otherwise its readers would miss the last deletions. It can be read until its last tombstone is
+removed, even if there is an object with the name of the collection by then.
+
+### Scenario: The feed can still be read when everything has been deleted
 
 * Given the object `/c/a` contains `1`
 * When I DELETE `/c/a`
@@ -71,6 +96,17 @@ removed.
   ```json
   {}
   ```
+
+### Scenario: An object has taken the name of the collection
+
+* Given the object `/c/a` contains `1`
+* When I read the feed of `/c/` to the end
+* And I DELETE `/c/a`
+* And I PUT `2` to `/c`
+* Then the status is 201
+* When I follow the `next` link
+* Then the status is 204
+* And the header `Tombstone` is `/c/a`
 
 ## Rule: Old tombstones are removed
 
@@ -115,7 +151,7 @@ In a cluster, the setting of the server that leads counts. Give all servers the 
 * And I follow the `next` link
 * Then the body is `3`
 
-### Scenario: A collection disappears with its last tombstone
+### Scenario: The feed disappears with its last tombstone
 
 * Given a running server with `--keep-tombstones 1s`
 * And the object `/c/a` contains `1`

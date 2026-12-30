@@ -38,10 +38,34 @@ The answer is the same as without `Long-Poll`.
 * And the status is 204
 * And the header `Tombstone` is `/c/a`
 
+### Scenario: A new collection ends the wait
+
+The answer leads to the collection, not to the object in it.
+
+* Then the long-poll is still waiting
+* When the object `/c/b/d` contains `2`
+* Then the long-poll returns
+* And the status is 204
+* And the `canonical` link is `/c/b/`
+* And there is no header `Tombstone`
+
+### Scenario: The end of a collection ends the wait
+
+* Given the object `/c/b/d` contains `2`
+* And I read the feed of `/c/` to the end
+* When I long-poll the `next` link
+* And I DELETE `/c/b/d`
+* Then the long-poll returns
+* And the status is 204
+* And the header `Tombstone` is `/c/b/`
+
 ### Scenario: Changes elsewhere don't end the wait
 
-* When the object `/x` contains `2`
-* And the object `/c/a/deeper` contains `3`
+* Given the object `/c/d/1` contains `1`
+* And I read the feed of `/c/` to the end
+* When I long-poll the `next` link
+* And the object `/x` contains `2`
+* And the object `/c/d/2` contains `3`
 * Then the long-poll is still waiting
 * When the object `/c/b` contains `4`
 * Then the long-poll returns
@@ -73,7 +97,7 @@ already has.
 
 ### Scenario: Readers only wait when they ask for it
 
-* When I GET `/c/?lastRevision=1` with headers:
+* When I GET `/c/?lastRevision=2` with headers:
   | Header    | Value |
   |-----------|-------|
   | Long-Poll | false |

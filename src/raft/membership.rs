@@ -108,7 +108,7 @@ impl Core {
             address: String::new(),
         };
         let peers = &self.peers;
-        let call = peers.call(leader, &member, "/v1/servers", change, STORING);
+        let call = peers.call(leader, &member, "/v2/servers", change, STORING);
         match call.await {
             Ok(attempt) => attempt,
             Err(CallError::NotSent(_)) => Attempt::NotLeading,

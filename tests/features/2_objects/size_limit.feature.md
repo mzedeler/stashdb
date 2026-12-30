@@ -4,7 +4,7 @@ Objects can be up to 16 MiB. `--max-object-size` sets another limit, up to 64 Mi
 bodies are refused with `413`.
 
 The reason for the limit is that a body is written in one piece, and holds up all other
-writes meanwhile. [PLAN.md](../../../PLAN.md) has more about this.
+writes meanwhile. [ARCHITECTURE.md](../../../ARCHITECTURE.md) has more about this.
 
 ## Background:
 

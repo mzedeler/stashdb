@@ -1,5 +1,5 @@
-/// What a request path refers to. `/foo` is an object, `/foo/` is a collection, and the
-/// two are independent of each other.
+/// What a request path refers to. `/foo` is an object, and `/foo/` is a collection. There is never
+/// both, see `src/store.rs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Object(String),
@@ -17,9 +17,16 @@ impl Target {
     }
 }
 
-/// The collection that an object is an immediate child of.
+/// The collection that an object or another collection is an immediate child of.
 pub fn collection_of(path: &str) -> &str {
+    let path = path.strip_suffix('/').unwrap_or(path);
     path.rfind('/').map_or("", |slash| &path[..=slash])
+}
+
+/// All collections that a path is in, from the inside to the outside, except for the root.
+pub fn collections_above(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(collection_of(path)), |path| Some(collection_of(path)))
+        .take_while(|collection| !matches!(*collection, "" | "/"))
 }
 
 /// Writes a path as a URL that leads to it. A URL that starts with `//` would name a
@@ -154,6 +161,18 @@ mod tests {
         assert_eq!(collection_of("/a"), "/");
         assert_eq!(collection_of("/a/b"), "/a/");
         assert_eq!(collection_of("/a//b"), "/a//");
+    }
+
+    #[test]
+    fn collections_are_in_collections() {
+        let above = |path| collections_above(path).collect::<Vec<_>>();
+        assert_eq!(above("/a/b/c"), ["/a/b/", "/a/"]);
+        assert_eq!(above("/a/b/"), ["/a/"]);
+        assert_eq!(above("/a//b"), ["/a//", "/a/"]);
+        assert_eq!(above("//b"), ["//"]);
+        for path in ["/a", "/a/", "/", "a", ""] {
+            assert!(above(path).is_empty(), "{path}");
+        }
     }
 
     #[test]

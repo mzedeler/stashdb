@@ -4,15 +4,15 @@
 client can make a copy of a collection and keep it up to date. There is no separate way to
 do the first copy: an empty client just starts from the beginning.
 
-Each response describes one object, with the same body and headers as a `GET` of the object
-itself, and adds:
+Most responses describe one object, with the same body and headers as a `GET` of the object
+itself. Others tell that there is a collection, see below. They add:
 
 | Header                | Meaning                                           |
 |-----------------------|---------------------------------------------------|
-| `Link`, rel=canonical | the path of the object                            |
+| `Link`, rel=canonical | the path of the object or collection              |
 | `Link`, rel=next      | where to find the following change                |
 | `Revision`            | the number of this change                         |
-| `Tombstone`           | the object has been deleted, and this is its path |
+| `Tombstone`           | this path is gone                                 |
 
 At the end of the feed the status is `204`, and there is no canonical link. The client keeps
 the next link and tries it again later, or waits with [Long
@@ -84,6 +84,45 @@ in the future.
 * Then the body is `1`
 * When I follow the `next` link
 * Then the body is `2`
+
+## Rule: Collections are announced where they are
+
+When a collection comes into being, the feed of the one above it says so: a `204` with the path of the
+collection in the canonical link. That is how a client discovers everything there is. It begins with `/`,
+and follows the feed of each collection that it learns about.
+
+What happens inside of the collection is only in its own feed. When the collection is gone, there is a
+[tombstone](deletions.feature.md) for it.
+
+These three have the status `204`:
+
+| Meaning                | Canonical link            | `Tombstone` |
+|------------------------|---------------------------|-------------|
+| there is a collection  | its path, ending in `/`   | no          |
+| something is gone      | its path                  | yes         |
+| the end of the feed    | no                        | no          |
+
+### Scenario: Discovering a collection
+
+* Given the object `/a/b/c` contains `1`
+* When I GET `/a/`
+* Then the status is 204
+* And the `canonical` link is `/a/b/`
+* And there is no header `Tombstone`
+* And there is a header `Revision`
+* When I follow the `canonical` link
+* Then the body is `1`
+* And the `canonical` link is `/a/b/c`
+
+### Scenario: Changes inside of a collection are not announced
+
+* Given the object `/a/b/c` contains `1`
+* When I read the feed of `/a/` to the end
+* And the object `/a/b/d` contains `2`
+* And I DELETE `/a/b/c`
+* And I follow the `next` link
+* Then the status is 204
+* And there is no `canonical` link
 
 ## Rule: Every object appears once, at its latest change
 

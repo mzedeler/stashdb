@@ -67,6 +67,19 @@ Requests wait for ten seconds before the server gives up on them.
 * When all servers are killed and started again
 * Then GET `/a` returns `hello` on every server
 
+## Rule: All servers need versions that fit together
+
+Every server carries out the same changes. If a new version does that in another way, the servers would
+end up with different data. Such versions refuse each other's requests, so a server with the wrong one
+doesn't take part. Version 2.0.0 doesn't fit together with later ones.
+
+### Scenario: A server with an older version
+
+* Given a cluster of 1 servers
+* When a server with version 2.0.0 asks server 1 for its vote
+* Then the status is 500
+* And the body contains `/v1/vote is not known`
+
 ## Rule: A server only starts with its own data and number
 
 The data directory belongs to one server of one cluster. The list must contain the server

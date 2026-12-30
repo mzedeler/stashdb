@@ -32,6 +32,9 @@ use super::tls::{Connector, Identity};
 use super::{LogId, Member, Status, Types, transport};
 use crate::snapshot::Snapshot;
 
+// The paths of requests begin with a version. Increase it when servers would come to different
+// results from the same log, so that they don't work together.
+
 /// Says which server a request is meant for.
 pub const RECIPIENT: &str = "stashdb-recipient";
 
@@ -293,7 +296,7 @@ impl RaftNetworkV2<Types> for Peer {
         option: RPCOption,
     ) -> Result<AppendResult<Types>, RPCError<Types>> {
         let answer: Result<Option<LogId>, StreamAppendError<Types>> =
-            self.call("/v1/append", request, &option).await?;
+            self.call("/v2/append", request, &option).await?;
         Ok(answer.map_err(Into::into))
     }
 
@@ -302,7 +305,7 @@ impl RaftNetworkV2<Types> for Peer {
         request: VoteRequest<Types>,
         option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        self.call("/v1/vote", request, &option).await
+        self.call("/v2/vote", request, &option).await
     }
 
     async fn pre_vote(
@@ -310,7 +313,7 @@ impl RaftNetworkV2<Types> for Peer {
         request: VoteRequest<Types>,
         option: RPCOption,
     ) -> Result<VoteResponse<Types>, RPCError<Types>> {
-        self.call("/v1/pre-vote", request, &option).await
+        self.call("/v2/pre-vote", request, &option).await
     }
 
     async fn transfer_leader(
@@ -318,7 +321,7 @@ impl RaftNetworkV2<Types> for Peer {
         request: TransferLeaderRequest<Types>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<Types>, RPCError<Types>> {
-        self.call("/v1/transfer-leader", request, &option).await
+        self.call("/v2/transfer-leader", request, &option).await
     }
 
     async fn full_snapshot(
@@ -345,7 +348,7 @@ impl RaftNetworkV2<Types> for Peer {
         let exchange = self.peers.send_to(
             self.server,
             &self.member,
-            "/v1/snapshot",
+            "/v2/snapshot",
             Body::from_stream(chunks),
             Duration::from_secs(24 * 60 * 60),
         );

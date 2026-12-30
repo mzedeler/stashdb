@@ -21,17 +21,21 @@ use crate::condition::Condition;
 use crate::disk::{self, Kind};
 use crate::object::Metadata;
 use crate::snapshot::{Snapshot, replace};
-use crate::target::collection_of;
+use crate::target::{collection_of, collections_above};
 
 /// Path to encoded [`Record`].
 pub(crate) const OBJECTS: TableDefinition<&str, &[u8]> = TableDefinition::new("objects");
 /// Path to body. Separate, so that looking at metadata doesn't load the body.
 pub(crate) const BODIES: TableDefinition<&str, &[u8]> = TableDefinition::new("bodies");
 
-/// Path to the revision of its deletion, for objects that have been deleted.
+/// Path of a collection to the revision of its creation. Contains exactly those that have an
+/// object in them, directly or further down, except for the root. So a collection comes with its
+/// first object and goes with its last one. Its path ends in a slash, also in the tables below.
+pub(crate) const COLLECTIONS: TableDefinition<&str, u64> = TableDefinition::new("collections");
+/// Path to the revision of its deletion, for objects and collections that are gone.
 pub(crate) const TOMBSTONES: TableDefinition<&str, u64> = TableDefinition::new("tombstones");
 /// Collection and revision to the path that changed. Each path appears once, at its
-/// latest revision. It is either in `OBJECTS` or in `TOMBSTONES`.
+/// latest revision. It is either in `OBJECTS`, in `COLLECTIONS` or in `TOMBSTONES`.
 pub(crate) const CHANGES: TableDefinition<(&str, u64), &str> = TableDefinition::new("changes");
 /// Revision of a deletion to its time in milliseconds and the path, for finding old ones.
 pub(crate) const DELETIONS: TableDefinition<u64, (u64, &str)> = TableDefinition::new("deletions");
@@ -140,13 +144,6 @@ impl Command {
             Command::Expire { .. } => {}
         }
     }
-
-    fn path(&self) -> Option<&str> {
-        match self {
-            Command::Put { path, .. } | Command::Delete { path, .. } => Some(path),
-            Command::Expire { .. } => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +162,10 @@ pub enum Outcome {
     /// Another request has used the idempotency key.
     KeyReused,
     Expired,
+    /// This object or collection is in the way. Nothing was changed.
+    Conflict {
+        path: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -177,8 +178,16 @@ struct Record {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Change {
     pub path: String,
-    /// The object as it is now, or nothing if it was deleted.
-    pub object: Option<(Metadata, Option<Bytes>)>,
+    pub state: State,
+}
+
+/// What a path in a feed is now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum State {
+    Object(Metadata, Option<Bytes>),
+    /// A collection is only in the feed because it exists, not because of what is in it.
+    Collection,
+    Deleted,
 }
 
 /// How far a reader of a feed has come.
@@ -214,7 +223,7 @@ pub enum Next {
 pub struct Listing {
     /// Following the feed from here gives everything that isn't in the listing.
     pub revision: u64,
-    /// Paths by name within the collection.
+    /// Paths by name within the collection. The names of collections end in a slash.
     pub objects: BTreeMap<String, String>,
     /// Whether there are more objects after these.
     pub has_more: bool,
@@ -242,6 +251,7 @@ impl Store {
         transaction.open_table(NUMBERS)?;
         transaction.open_table(OBJECTS)?;
         transaction.open_table(BODIES)?;
+        transaction.open_table(COLLECTIONS)?;
         transaction.open_table(TOMBSTONES)?;
         transaction.open_table(DELETIONS)?;
         transaction.open_table(HORIZONS)?;
@@ -275,14 +285,7 @@ impl Store {
         let mut outcomes = Vec::with_capacity(commands.len());
         let mut changed = BTreeSet::new();
         for command in commands {
-            let outcome = apply(&transaction, command)?;
-            if matches!(
-                outcome,
-                Outcome::Created | Outcome::Replaced | Outcome::Deleted
-            ) {
-                changed.extend(command.path().map(collection_of));
-            }
-            outcomes.push(outcome);
+            outcomes.push(apply(&transaction, command, &mut changed)?);
         }
         transaction.open_table(POSITION)?.insert((), position)?;
         transaction.commit()?;
@@ -316,6 +319,7 @@ impl Store {
         }
         replace(source, &target, OBJECTS)?;
         replace(source, &target, BODIES)?;
+        replace(source, &target, COLLECTIONS)?;
         replace(source, &target, TOMBSTONES)?;
         replace(source, &target, DELETIONS)?;
         replace(source, &target, HORIZONS)?;
@@ -374,15 +378,22 @@ impl Store {
         let (key, path) = entry?;
         let path = path.value().to_owned();
         progress.read = key.value().1;
-        let change = Change {
-            object: read_object(&transaction, &path, |_| with_body)?,
-            path,
+        let state = if path.ends_with('/') {
+            match transaction.open_table(COLLECTIONS)?.get(path.as_str())? {
+                Some(_) => State::Collection,
+                None => State::Deleted,
+            }
+        } else {
+            match read_object(&transaction, &path, |_| with_body)? {
+                Some((metadata, body)) => State::Object(metadata, body),
+                None => State::Deleted,
+            }
         };
-        Ok(Next::Change(change, progress))
+        Ok(Next::Change(Change { path, state }, progress))
     }
 
-    /// Returns the objects in a collection in order of their names, if the collection exists.
-    /// Begins after a name, and stops after a number of objects.
+    /// Returns what is in a collection in order of the names, if the collection exists. Begins
+    /// after a name, and stops after a number of objects and collections.
     pub fn list(
         &self,
         collection: &str,
@@ -404,7 +415,13 @@ impl Store {
             has_more: false,
         };
         let objects = transaction.open_table(OBJECTS)?;
-        let mut start = Bound::Excluded(format!("{collection}{}", after.unwrap_or_default()));
+        // `0` comes after `/`, so this is after everything in a collection.
+        let end_of = |child: &str| Bound::Included(format!("{collection}{child}0"));
+        let after = after.unwrap_or_default();
+        let mut start = match after.split_once('/') {
+            Some((child, _)) => end_of(child),
+            None => Bound::Excluded(format!("{collection}{after}")),
+        };
         'search: loop {
             let range: (Bound<&str>, Bound<&str>) =
                 (start.as_ref().map(String::as_str), Bound::Unbounded);
@@ -414,14 +431,17 @@ impl Store {
                 let Some(name) = path.strip_prefix(collection) else {
                     break 'search;
                 };
-                if let Some((child, _)) = name.split_once('/') {
-                    // Jump over everything that is further down. `0` comes after `/`.
-                    start = Bound::Included(format!("{collection}{child}0"));
-                    continue 'search;
-                }
                 if listing.objects.len() == limit {
                     listing.has_more = true;
                     break 'search;
+                }
+                if let Some((child, _)) = name.split_once('/') {
+                    let name = format!("{child}/");
+                    let path = format!("{collection}{name}");
+                    listing.objects.insert(name, path);
+                    // Jump over everything that is further down.
+                    start = end_of(child);
+                    continue 'search;
                 }
                 listing.objects.insert(name.to_owned(), path.to_owned());
             }
@@ -476,15 +496,11 @@ fn read_object(
     Ok(Some((metadata, Some(body))))
 }
 
-/// A collection exists if it has children or tombstones, or if there is an object of the same
-/// name. The root always exists.
+/// Whether a collection can be read. That is so as long as it has tombstones, even if nothing else
+/// is left of it. The root always exists.
 fn exists(transaction: &ReadTransaction, collection: &str) -> anyhow::Result<bool> {
     let changes = transaction.open_table(CHANGES)?;
-    let objects = transaction.open_table(OBJECTS)?;
-    let owner = collection.strip_suffix('/').unwrap_or(collection);
-    Ok(owner.is_empty()
-        || changes.range(revisions(collection, 0))?.next().is_some()
-        || objects.get(owner)?.is_some())
+    Ok(collection == "/" || changes.range(revisions(collection, 0))?.next().is_some())
 }
 
 /// The keys in `CHANGES` of a collection's changes after a revision.
@@ -496,7 +512,12 @@ fn decode(encoded: &[u8]) -> anyhow::Result<Record> {
     postcard::from_bytes(encoded).context("can't decode metadata")
 }
 
-fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Outcome> {
+/// Carries out a command, and adds the collections with new entries in their feeds to `changed`.
+fn apply(
+    transaction: &WriteTransaction,
+    command: &Command,
+    changed: &mut BTreeSet<String>,
+) -> anyhow::Result<Outcome> {
     let mut objects = transaction.open_table(OBJECTS)?;
     let mut bodies = transaction.open_table(BODIES)?;
     let mut tombstones = transaction.open_table(TOMBSTONES)?;
@@ -516,14 +537,21 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
             return Ok(Outcome::Expired);
         }
     };
-    if let Command::Put {
-        metadata,
-        idempotency_key: Some(key),
-        ..
-    } = command
-    {
-        let collection = collection_of(path);
-        let mut keys = transaction.open_table(KEYS)?;
+    let mut record_change = |path: &str, previous| {
+        changed.insert(collection_of(path).to_owned());
+        record_change(transaction, path, previous)
+    };
+    let key = match command {
+        Command::Put {
+            metadata,
+            idempotency_key: Some(key),
+            ..
+        } => Some((metadata, key)),
+        _ => None,
+    };
+    let collection = collection_of(path);
+    if let Some((metadata, key)) = key {
+        let keys = transaction.open_table(KEYS)?;
         if let Some(first) = keys.get((collection, key.as_str()))? {
             let (_, path, etag) = first.value();
             // The ETag covers everything that is stored.
@@ -535,6 +563,17 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
                 Outcome::KeyReused
             });
         }
+    }
+    let mut collections = transaction.open_table(COLLECTIONS)?;
+    if matches!(command, Command::Put { .. }) {
+        // Comes before the key is remembered, because the client may solve the conflict and repeat
+        // the request.
+        if let Some(path) = find_conflict(&objects, &collections, path)? {
+            return Ok(Outcome::Conflict { path });
+        }
+    }
+    if let Some((metadata, key)) = key {
+        let mut keys = transaction.open_table(KEYS)?;
         let time = metadata.modified_millis();
         keys.insert(
             (collection, key.as_str()),
@@ -560,7 +599,27 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
     };
     match command {
         Command::Put { metadata, body, .. } => {
-            let revision = record_change(transaction, path, previous)?;
+            let mut remove_tombstone = |path: &str| -> anyhow::Result<Option<u64>> {
+                let deletion = tombstones.remove(path)?.map(|revision| revision.value());
+                if let Some(deletion) = deletion {
+                    transaction.open_table(DELETIONS)?.remove(deletion)?;
+                }
+                Ok(deletion)
+            };
+            // From the outside to the inside, as if somebody had created them one by one.
+            let mut missing = Vec::new();
+            for collection in collections_above(path) {
+                if collections.get(collection)?.is_some() {
+                    break;
+                }
+                missing.push(collection);
+            }
+            for collection in missing.into_iter().rev() {
+                let revision = record_change(collection, remove_tombstone(collection)?)?;
+                collections.insert(collection, revision)?;
+            }
+
+            let revision = record_change(path, previous)?;
             let mut metadata = metadata.clone();
             if let Some(current) = &current {
                 metadata.follow(&current.metadata);
@@ -568,11 +627,7 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
             let encoded = postcard::to_stdvec(&Record { revision, metadata })?;
             objects.insert(path, encoded.as_slice())?;
             bodies.insert(path, body.as_ref())?;
-            if let Some(deletion) = tombstones.remove(path)? {
-                transaction
-                    .open_table(DELETIONS)?
-                    .remove(deletion.value())?;
-            }
+            remove_tombstone(path)?;
             Ok(match current {
                 None => Outcome::Created,
                 Some(_) => Outcome::Replaced,
@@ -582,17 +637,53 @@ fn apply(transaction: &WriteTransaction, command: &Command) -> anyhow::Result<Ou
             if current.is_none() {
                 return Ok(Outcome::NotFound);
             }
-            let revision = record_change(transaction, path, previous)?;
+            let mut deletions = transaction.open_table(DELETIONS)?;
+            let revision = record_change(path, previous)?;
             objects.remove(path)?;
             bodies.remove(path)?;
             tombstones.insert(path, revision)?;
-            transaction
-                .open_table(DELETIONS)?
-                .insert(revision, (*time, path))?;
+            deletions.insert(revision, (*time, path))?;
+            // Collections go with the last object in them.
+            for collection in collections_above(path) {
+                let first = objects.range(collection..)?.next().transpose()?;
+                if first.is_some_and(|(path, _)| path.value().starts_with(collection)) {
+                    break;
+                }
+                let previous = collections
+                    .remove(collection)?
+                    .map(|created| created.value());
+                let revision = record_change(collection, previous)?;
+                tombstones.insert(collection, revision)?;
+                deletions.insert(revision, (*time, collection))?;
+            }
             Ok(Outcome::Deleted)
         }
         Command::Expire { .. } => unreachable!("was carried out above"),
     }
+}
+
+/// Looks for an object or a collection that doesn't leave room for a new object: a name is either
+/// one or the other.
+fn find_conflict(
+    objects: &impl ReadableTable<&'static str, &'static [u8]>,
+    collections: &impl ReadableTable<&'static str, u64>,
+    path: &str,
+) -> anyhow::Result<Option<String>> {
+    let same_name = format!("{path}/");
+    if collections.get(same_name.as_str())?.is_some() {
+        return Ok(Some(same_name));
+    }
+    for collection in collections_above(path) {
+        // If it exists already, so do those above it, and there is no such object.
+        if collections.get(collection)?.is_some() {
+            break;
+        }
+        let same_name = &collection[..collection.len() - 1];
+        if objects.get(same_name)?.is_some() {
+            return Ok(Some(same_name.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 fn remove_tombstones(transaction: &WriteTransaction, before: u64) -> anyhow::Result<()> {
@@ -797,24 +888,27 @@ mod tests {
         all
     }
 
-    /// Names that sort before and after the slash, next to collections of the same name.
+    /// Names that sort before and after the slash, next to collections.
     #[test]
     fn pages_skip_what_is_further_down() {
         let directory = TempDir::new().unwrap();
         let store = Store::open(directory.path()).unwrap();
         for path in [
-            "/b", "/c", "/c/a", "/c/a/x", "/c/a/y/z", "/c/a-b", "/c/a-b/x", "/c/a0", "/c/a%2Fb",
-            "/c/b/x", "/c/c", "/c//x", "/c0", "/d",
+            "/b", "/c/a/x", "/c/a/y/z", "/c/a-b/x", "/c/a-c", "/c/a0", "/c/a%2Fb", "/c/b/x",
+            "/c/c", "/c//x", "/c0", "/d",
         ] {
-            run(&store, put(path, "", Condition::default()));
+            let outcome = run(&store, put(path, "", Condition::default()));
+            assert_eq!(outcome, Outcome::Created);
         }
         let names: Vec<String> = list(&store, "/c/").objects.into_keys().collect();
-        assert_eq!(names, ["a", "a%2Fb", "a-b", "a0", "c"]);
+        assert_eq!(names, ["/", "a%2Fb", "a-b/", "a-c", "a/", "a0", "b/", "c"]);
         let names: Vec<String> = list(&store, "/").objects.into_keys().collect();
-        assert_eq!(names, ["b", "c", "c0", "d"]);
+        assert_eq!(names, ["b", "c/", "c0", "d"]);
         // It doesn't matter whether the last object still exists.
         let page = store.list("/c/", Some("a-"), 10).unwrap().unwrap();
-        assert_eq!(page.objects.len(), 3);
+        assert_eq!(page.objects.len(), 6);
+        let page = store.list("/c/", Some("a.b/"), 10).unwrap().unwrap();
+        assert_eq!(page.objects.len(), 4);
     }
 
     #[test]
@@ -890,11 +984,16 @@ mod tests {
                         let command = put(&path, body.clone(), Condition::default());
                         (command, Some(body))
                     };
-                    if store.apply(&[command], b"").is_err() {
-                        pending = Some((path, body));
-                        break;
+                    match store.apply(&[command], b"") {
+                        Ok(outcomes) if matches!(outcomes[0], Outcome::Conflict { .. }) => {}
+                        Ok(_) => {
+                            acknowledged.insert(path, body);
+                        }
+                        Err(_) => {
+                            pending = Some((path, body));
+                            break;
+                        }
                     }
-                    acknowledged.insert(path, body);
                 }
             }
             disk.lose_power(&mut random);
@@ -931,7 +1030,7 @@ mod tests {
         }
     }
 
-    /// Objects on several levels, some on top of a collection.
+    /// Objects on several levels, some with the name of a collection.
     const PATHS: [&str; 5] = ["/a", "/b", "/a/b", "/a/c", "/a/b/c"];
 
     #[derive(Debug, Clone)]
@@ -984,6 +1083,12 @@ mod tests {
         condition
     }
 
+    /// The collections that objects are in, except for the root.
+    fn collections(model: &HashMap<String, u8>) -> BTreeSet<String> {
+        let paths = model.keys().flat_map(|path| collections_above(path));
+        paths.map(str::to_owned).collect()
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -1006,6 +1111,19 @@ mod tests {
                         continue;
                     }
                 };
+                // A name is an object or a collection.
+                let conflict = model.keys().find_map(|other| {
+                    if other.starts_with(&format!("{path}/")) {
+                        Some(format!("{path}/"))
+                    } else {
+                        path.starts_with(&format!("{other}/")).then(|| other.clone())
+                    }
+                });
+                if let (Some(value), Some(conflict)) = (value, conflict) {
+                    let outcome = run(&store, put(&path, vec![value], condition(&guard)));
+                    prop_assert_eq!(outcome, Outcome::Conflict { path: conflict });
+                    continue;
+                }
                 let current = model.get(&path).copied();
                 let allowed = match guard {
                     Guard::None => true,
@@ -1026,16 +1144,28 @@ mod tests {
                 };
                 prop_assert_eq!(&run(&store, command), &expected);
                 if allowed && expected != Outcome::NotFound {
-                    changed.retain(|other| *other != path);
-                    changed.push(path.clone());
+                    let before = collections(&model);
                     match value {
-                        Some(value) => model.insert(path, value),
+                        Some(value) => model.insert(path.clone(), value),
                         None => model.remove(&path),
                     };
+                    let after = collections(&model);
+                    let gone: Vec<_> = before.difference(&after).cloned().collect();
+                    // New collections come before the object, and empty ones go after it.
+                    let news = after
+                        .difference(&before)
+                        .cloned()
+                        .chain([path])
+                        .chain(gone.into_iter().rev());
+                    for path in news {
+                        changed.retain(|other| *other != path);
+                        changed.push(path);
+                    }
                 }
             }
 
             let expected_body = |path: &str| model.get(path).map(|value| Bytes::from(vec![*value]));
+            let live = collections(&model);
             for path in PATHS {
                 prop_assert_eq!(body(&store, path), expected_body(path));
             }
@@ -1043,27 +1173,34 @@ mod tests {
                 let expected: Vec<_> = changed
                     .iter()
                     .filter(|path| collection_of(path) == collection)
-                    .map(|path| (path.clone(), expected_body(path)))
+                    .map(|path| (path.clone(), expected_body(path), live.contains(path)))
                     .collect();
                 let (feed, last) = feed(&store, collection);
                 let actual: Vec<_> = feed
                     .into_iter()
-                    .map(|change| (change.path, change.object.map(|(_, body)| body.unwrap())))
+                    .map(|change| match change.state {
+                        State::Object(_, body) => (change.path, body, false),
+                        State::Collection => (change.path, None, true),
+                        State::Deleted => (change.path, None, false),
+                    })
                     .collect();
                 prop_assert_eq!(&actual, &expected);
 
                 let listing = list(&store, collection);
                 prop_assert_eq!(listing.revision, last);
-                let mut live: Vec<_> = expected
+                let mut existing: Vec<_> = expected
                     .into_iter()
-                    .filter_map(|(path, body)| body.map(|_| path))
+                    .filter(|(_, body, is_collection)| body.is_some() || *is_collection)
+                    .map(|(path, ..)| path)
                     .collect();
-                live.sort();
-                prop_assert_eq!(listing.objects.into_values().collect::<Vec<_>>(), live);
+                existing.sort();
+                prop_assert_eq!(listing.objects.into_values().collect::<Vec<_>>(), existing);
             }
             let transaction = store.database.begin_read().unwrap();
             let bodies = transaction.open_table(BODIES).unwrap();
             prop_assert_eq!(bodies.len().unwrap(), model.len() as u64);
+            let table = transaction.open_table(COLLECTIONS).unwrap();
+            prop_assert_eq!(table.len().unwrap(), live.len() as u64);
         }
 
         /// However slowly a client reads, and whenever tombstones are removed, it either ends
@@ -1073,6 +1210,8 @@ mod tests {
             steps in prop::collection::vec((0..12u8, 0..4usize, 0..3usize, 0..30u64), 1..80)
         ) {
             const COLLECTION: &str = "/c/";
+            // Two are in the way of each other, and one is only seen as its collection.
+            const PATHS: [&str; 4] = ["/c/0", "/c/1", "/c/1/x", "/c/2/x"];
             let directory = TempDir::new().unwrap();
             let store = Store::open(directory.path()).unwrap();
             let mut readers = vec![(BTreeSet::new(), Progress::default()); 3];
@@ -1085,9 +1224,9 @@ mod tests {
                             read: next.read,
                             begun: next.begun_ahead().unwrap_or_default(),
                         };
-                        match change.object {
-                            Some(_) => seen.insert(change.path),
-                            None => seen.remove(&change.path),
+                        match change.state {
+                            State::Deleted => seen.remove(&change.path),
+                            _ => seen.insert(change.path),
                         };
                         true
                     }
@@ -1112,7 +1251,7 @@ mod tests {
             };
             for (time, (action, path, reader, age)) in steps.into_iter().enumerate() {
                 let time = time as u64;
-                let path = format!("{COLLECTION}{path}");
+                let path = PATHS[path].to_owned();
                 match action {
                     0..4 => {
                         run(&store, put(&path, "", Condition::default()));
@@ -1166,16 +1305,14 @@ mod tests {
             run(&store, Command::Expire { what, before: 1 });
             rounds += 1;
         }
-        assert_eq!(rounds, 3);
+        // Each collection has a tombstone of its own.
+        assert_eq!(rounds, 5);
         let transaction = store.database.begin_read().unwrap();
         assert!(transaction.open_table(CHANGES).unwrap().is_empty().unwrap());
-        assert!(
-            transaction
-                .open_table(HORIZONS)
-                .unwrap()
-                .is_empty()
-                .unwrap()
-        );
+        // Only that of the root.
+        assert_eq!(transaction.open_table(HORIZONS).unwrap().len().unwrap(), 1);
+        let collections = transaction.open_table(COLLECTIONS).unwrap();
+        assert!(collections.is_empty().unwrap());
         let tombstones = transaction.open_table(TOMBSTONES).unwrap();
         assert!(tombstones.is_empty().unwrap());
     }

@@ -1,12 +1,22 @@
-# stashdb in Rust: plan
+# The architecture of stashdb
 
 A standalone HTTP server that stores what you `PUT` to a path and serves exactly
 the same thing back. Several servers form a Raft cluster with automatic failover.
+
+This file has the design and the reasons behind it. What stashdb does in detail is in
+[the documentation](tests/features/README.md), and features that may come later are in `BACKLOG.md`.
 
 ## Decisions
 
 - **`GET /foo/` returns the change feed** by default. `GET /foo/?list` returns JSON.
 - **A collection contains only its immediate children.** `/a/b` is in `/a/`, not in `/`.
+- **Paths work as in a file system.** A name is either an object or a collection, so `/a` and `/a/b`
+  can't both be objects. Up to and including version 2.0.0, they could.
+- **Collections make themselves.** Unlike directories, they come into being with the first object in
+  them, on all levels at once, and go with the last one. If empty ones stayed, their names could never
+  be used for objects again, because there is no way to delete a collection.
+- **Collections are discovered through the change feed**, in that of the collection above them. There is
+  no separate mechanism, so a client can copy everything, or follow it, beginning at `/`.
 - **Object bodies travel whole through the Raft log.** The limit is 16 MiB by
   default and can be configured up to 64 MiB. Larger bodies get `413`.
 
@@ -22,6 +32,10 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 - `PUT` answers `201` when it creates an object and `204` when it replaces one.
   (stashdb3 always answered `201`.)
 - `DELETE` answers `204`, or `404` if there was nothing to delete.
+- `PUT` and `POST` answer `409` if an object would be below another one, or have the name of a
+  collection. That is decided when the write is applied, so it is safe under concurrency. It comes
+  before the conditions, and before an `Idempotency-Key` is remembered.
+- An object can be in up to 100 collections, because one `PUT` can create all of them. More get `400`.
 - The query string is ignored.
 - Paths that differ only in needless percent-encoding are the same path: `/%7Ea` is
   `/~a`. `%2F` is not a slash.
@@ -36,24 +50,28 @@ the same thing back. Several servers form a Raft cluster with automatic failover
 
 ### Collections: paths that end in `/`
 
-- `/foo` and `/foo/` are independent. Deleting `/foo` leaves `/foo/` alone.
+- `/foo` and `/foo/` are never there at the same time. The one that comes second gets `409`.
+- `/foo/` exists as long as there is an object in it, directly or further down.
 - Every write gets a new, higher revision. An object appears in the feed once, at its
   latest revision.
 - `GET /foo/` returns the first change; `?lastRevision=N` returns the first change
   after `N`. Clients should follow `Link: rel=next` and treat `N` as opaque.
+- When a collection comes into being, the feed of the one above it gets a `204` with the collection as
+  `rel=canonical`. When it goes, there is a tombstone. What happens inside of it is only in its own feed.
 - Each feed response carries `Revision` and `Link` with `rel=next`, plus
-  `rel=canonical` when it describes an object.
-- A deleted object appears as `204` with a `Tombstone` header.
+  `rel=canonical` when it describes an object or a collection.
+- What has been deleted appears as `204` with a `Tombstone` header.
 - Tombstones are removed after 30 days, or `--keep-tombstones`. A reader that may have missed one
   gets `410`, with a link with `rel=first`.
 - At the end of the feed: `204`, with a `next` link that can be retried.
 - `Long-Poll: true` holds the request open until there is a change. After 50 seconds, or
   when the server stops, it answers like the end of the feed, and the client can retry.
-- `404` if the collection has never had children and `/foo` doesn't exist. If only
-  `/foo` exists, the collection is empty: `204`. The root `/` always exists.
-- `GET /foo/?list` returns `{"name": "/foo/name", ...}` without deleted objects, up to 1,000 at
-  a time. `rel=next` leads to the next page, and `rel=monitor` to the changes since the first
-  page, so a reader can start from a listing.
+- `404` if the collection has neither children nor tombstones, also if there is an object `/foo`.
+  The root `/` always exists.
+- `GET /foo/?list` returns `{"name": "/foo/name", "sub/": "/foo/sub/", ...}` without what has been
+  deleted, up to 1,000 at a time. Collections are included, because a reader that continues with the feed
+  would never hear of them otherwise. `rel=next` leads to the next page, and `rel=monitor` to the
+  changes since the first page, so a reader can start from a listing.
 - Feeds and listings are sent with `Cache-Control: no-store`.
 - `PUT` and `DELETE` on a collection get `405`.
 - `POST /foo/` creates an object with a generated name and returns it as
@@ -66,8 +84,6 @@ the same thing back. Several servers form a Raft cluster with automatic failover
   cluster traffic get their own port.
 - WebDAV `LOCK`/`UNLOCK`, which stashdb3 listed as todos but never implemented.
 
-Features that may come later are in `BACKLOG.md`.
-
 ## Stack
 
 | Need | Choice |
@@ -77,8 +93,6 @@ Features that may come later are in `BACKLOG.md`.
 | Raft log and state | `redb` |
 | Node-to-node | `axum` and `hyper-util`, on a separate port, and `rustls` with `aws-lc-rs` |
 | Tests | `cucumber`, `proptest`, `turmoil`, `tempfile` |
-
-Dependencies are added in the step that first needs them.
 
 ## Cluster design
 
@@ -117,12 +131,14 @@ Dependencies are added in the step that first needs them.
     refuse each other's requests.
 17. Both database files begin with a header of 4 KiB that has a magic constant and the version of the
     format. redb gets the rest of the file, by way of its `StorageBackend`. See `src/disk.rs`.
-
 18. Nodes can encrypt their connections with TLS 1.3, where both sides show a certificate from an
     authority that only serves this cluster. Every holder of a certificate is trusted fully, and
     the certificate has to fit the address. With certificates, there is no way back to plain
     connections, so nobody can force one. TLS wraps the transport in `src/raft/tls.rs`, and
     the simulated clusters do without it.
+
+19. The paths of requests between nodes begin with a version. It changes when nodes would come to
+    different results from the same log, so that they refuse to work together instead.
 
 Three nodes survive one failure. Two nodes survive none.
 
@@ -145,21 +161,22 @@ with three nodes on one machine and a shared disk:
 Even bodies of 64 MiB caused no elections. They make everybody else wait, though, so 16 MiB
 remains the default.
 
-## Steps
+## The store
 
-1. **Skeleton (done).** Crate, Cucumber harness, and stashdb3's tests as feature files.
-2. **Objects (done)** on one node, with crash safety and the size limit. All writes go through
-   one "apply command" interface.
-3. **Collections (done).** Feed, tombstones, listing, `POST`, long polling.
-4. **Raft with one member (done).** Every scenario stays green.
-5. **Three nodes (done).** Elections, forwarding, failover, and snapshots for nodes that were away
-   for long.
-6. **Membership (done).** Adding, removing, replacing and moving nodes, and making a cluster of a
-   single server with data.
-7. **Hardening.**
-   - Done: compression, removal of old tombstones, a way to continue when most nodes are lost
-     forever, fault tests with `turmoil`, paging of large listings, and TLS between the servers.
-   - On hold: TLS and bearer auth for clients, metrics, backup, and caching headers for objects.
+Each change gets a revision from one counter. All tables are changed in one transaction.
+
+| Table         | Content                                                                   |
+|---------------|---------------------------------------------------------------------------|
+| `objects`     | path to metadata. The bodies are in a table of their own                   |
+| `collections` | path of a collection to the revision of its creation. Only those with objects |
+| `tombstones`  | path to the revision of its deletion, for objects and collections          |
+| `changes`     | collection and revision to the path that changed. This is the feed         |
+
+- A `PUT` first looks for objects above it and for a collection of its name. Then it adds the missing
+  collections from the outside to the inside, each with a revision of its own, and the object last.
+- A `DELETE` removes the object, and then each collection above it that has nothing left.
+- Looking whether anything is left is one lookup, because paths are sorted. So there are no counters.
+- Data in an older format isn't converted. The server refuses to start with it.
 
 ## Old bugs to guard against
 
@@ -186,8 +203,7 @@ remains the default.
   lost packets, and pulled cables. It is left out where namespaces aren't allowed, unless
   `STASHDB_NETWORK=1` is set. On Ubuntu, they may need
   `sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
-- Features that aren't implemented yet are tagged `@pending` and skipped. Each step of
-  the plan removes the tag from the features it delivers.
+- Features that are being worked on can be tagged `@pending`, and are skipped then.
 
 ```sh
 cargo test                                     # everything that should pass

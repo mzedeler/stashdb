@@ -1,7 +1,7 @@
 # Feature: What a collection contains
 
-A path that ends in `/` is a collection. It contains the objects directly below it: `/a/b`
-is in `/a/`, but not in `/`.
+A path that ends in `/` is a collection. It is like a directory, and contains the objects and
+collections directly below it: `/a/b` and `/a/c/` are in `/a/`, but `/a/c/d` is not.
 
 Collections are not created or deleted. They follow from the objects that are stored.
 
@@ -20,16 +20,18 @@ What is further down has a collection of its own.
 ### Scenario: Grandchildren are not included
 
 * Given the object `/a` contains `1`
-* And the object `/a/b` contains `2`
-* And the object `/a/b/c` contains `3`
+* And the object `/b/c` contains `2`
+* And the object `/b/d/e` contains `3`
 * Then the feed of `/` is:
   | Path | Body |
   |------|------|
   | /a   | 1    |
-* And the feed of `/a/` is:
-  | Path | Body |
-  |------|------|
-  | /a/b | 2    |
+  | /b/  |      |
+* And the feed of `/b/` is:
+  | Path  | Body |
+  |-------|------|
+  | /b/c  | 2    |
+  | /b/d/ |      |
 
 ### Scenario: Other collections are not included
 
@@ -41,41 +43,50 @@ What is further down has a collection of its own.
   |------|------|
   | /a/1 | 1    |
 
-## Rule: Collections and objects are independent
+## Rule: Collections come with their first object, and go with their last one
 
-`/a` and `/a/` have similar names, but neither needs the other.
+There is no need to create `/a/` and `/a/b/` before storing `/a/b/c`: they come into being with it. When
+the last object in them is deleted, directly or further down, they are gone too.
 
-There is one connection: a collection exists from the moment there is something that could
-have children. That is why a client may begin to follow `/a/` as soon as `/a` exists.
+Collections that come and go are in the feed of the collection above them, so clients can discover
+them. See [The change feed](change_feed.feature.md).
 
-### Scenario: A collection doesn't need an object of the same name
+### Scenario: Storing something deep down
 
-* Given the object `/a/b` contains `1`
-* Then GET `/a/` returns `1`
-* When I GET `/a`
-* Then the status is 404
+* Given the object `/a/b/c` contains `1`
+* Then GET `/a/b/` returns `1`
+* And the feed of `/a/` is:
+  | Path  | Body |
+  |-------|------|
+  | /a/b/ |      |
+* And the feed of `/` is:
+  | Path | Body |
+  |------|------|
+  | /a/  |      |
 
-### Scenario: Deleting an object keeps its collection
+### Scenario: A collection is gone when its last object is
 
-* Given the object `/a` contains `1`
-* And the object `/a/b` contains `2`
-* When I DELETE `/a`
-* Then GET `/a/b` returns `2`
-* And GET `/a/` returns `2`
-
-### Scenario: The collection of an object without children is empty
-
-* Given the object `/a` contains `1`
-* When I GET `/a/`
-* Then the status is 204
-* When the object `/a/b` contains `2`
-* And I follow the `next` link
-* Then the body is `2`
+* Given the object `/a/b/c` contains `1`
+* And the object `/a/d` contains `2`
+* When I DELETE `/a/b/c`
+* And I GET `/a/?list`
+* Then the body is the JSON:
+  ```json
+  {"d": "/a/d"}
+  ```
+* When I DELETE `/a/d`
+* And I GET `/?list`
+* Then the body is the JSON:
+  ```json
+  {}
+  ```
 
 ### Scenario: A collection that never had children
 
 * Given the object `/b` contains `1`
 * When I GET `/a/`
+* Then the status is 404
+* When I GET `/b/`
 * Then the status is 404
 
 ### Scenario: The root exists from the start
@@ -85,6 +96,90 @@ have children. That is why a client may begin to follow `/a/` as soon as `/a` ex
 * When the object `/a` contains `1`
 * And I follow the `next` link
 * Then the body is `1`
+
+## Rule: A name is either an object or a collection
+
+As in a file system, `/a` and `/a/` can't exist at the same time. Whatever comes second is refused with
+`409`, and the answer says what is in the way. Delete that first. This way, everything can be copied to
+a directory of files.
+
+The conflict is found before conditions such as `If-None-Match` are looked at.
+
+### Scenario: There can't be anything below an object
+
+* Given the object `/a` contains `1`
+* When I PUT `2` to `/a/b`
+* Then the status is 409
+* And the body contains `/a is an object`
+* When I PUT `2` to `/a/b/c`
+* Then the status is 409
+* When I GET `/a/`
+* Then the status is 404
+* And GET `/a` returns `1`
+
+### Scenario: There can't be an object with the name of a collection
+
+* Given the object `/a/b/c` contains `1`
+* When I PUT `2` to `/a/b`
+* Then the status is 409
+* And the body contains `There is a collection /a/b/`
+* When I PUT `2` to `/a`
+* Then the status is 409
+* When I GET `/a`
+* Then the status is 404
+* And GET `/a/b/c` returns `1`
+
+### Scenario: Conditions don't matter when there is a conflict
+
+* Given the object `/a/b` contains `1`
+* When I PUT `2` to `/a` with headers:
+  | Header   | Value |
+  |----------|-------|
+  | If-Match | *     |
+* Then the status is 409
+* When I PUT `2` to `/a/b/c` with headers:
+  | Header        | Value |
+  |---------------|-------|
+  | If-None-Match | *     |
+* Then the status is 409
+
+### Scenario: POST needs a collection too
+
+A refused request doesn't use up its [`Idempotency-Key`](repeating_a_post.feature.md).
+
+* Given the object `/a` contains `1`
+* When I POST `2` to `/a/` with headers:
+  | Header          | Value |
+  |-----------------|-------|
+  | Idempotency-Key | k1    |
+* Then the status is 409
+* When I DELETE `/a`
+* And I POST `2` to `/a/` with headers:
+  | Header          | Value |
+  |-----------------|-------|
+  | Idempotency-Key | k1    |
+* Then the status is 201
+* When I follow the `canonical` link
+* Then the body is `2`
+
+### Scenario: An object becomes a collection, and an object again
+
+* Given the object `/a` contains `1`
+* When I DELETE `/a`
+* And I PUT `2` to `/a/b`
+* Then the status is 201
+* When I DELETE `/a/b`
+* And I PUT `3` to `/a`
+* Then the status is 201
+* And GET `/a` returns `3`
+
+### Scenario: Similar names are not in the way
+
+* Given the object `/a/b` contains `1`
+* When I PUT `2` to `/a/bc`
+* Then the status is 201
+* When I PUT `3` to `/a-`
+* Then the status is 201
 
 ## Rule: Collections can't be replaced or deleted as a whole
 

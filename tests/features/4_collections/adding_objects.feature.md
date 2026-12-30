@@ -9,6 +9,9 @@ curl -i http://127.0.0.1:3000/notes/ -H 'Content-Type: text/plain' -d 'Buy milk'
 
 Names begin with the time, so that a listing is roughly in order of creation.
 
+The collection doesn't have to exist, but there can't be an object of the same name, see [What a
+collection contains](contents.feature.md).
+
 Repeating a `POST` creates another object, unless it has an `Idempotency-Key`. That is the subject of
 [Repeating a POST](repeating_a_post.feature.md).
 

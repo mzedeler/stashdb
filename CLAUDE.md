@@ -1,7 +1,7 @@
 # stashdb
 
-An HTTP data store in Rust. `README.md` is the overview, `PLAN.md` has the design and the next
-steps, and `BACKLOG.md` has features for later.
+An HTTP data store in Rust. `README.md` is the overview, `ARCHITECTURE.md` has the design and the
+reasons behind it, and `BACKLOG.md` has features for later.
 
 ## Documentation and tests
 

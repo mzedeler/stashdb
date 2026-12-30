@@ -109,7 +109,12 @@ fn is_explained(text: &str, keyword: &str, name: &str) -> bool {
 }
 
 fn documents() -> Vec<PathBuf> {
-    let documents = ["README.md", "DOCUMENTING.md", "CLAUDE.md", "PLAN.md"];
+    let documents = [
+        "README.md",
+        "DOCUMENTING.md",
+        "CLAUDE.md",
+        "ARCHITECTURE.md",
+    ];
     documents
         .map(|name| root().join(name))
         .into_iter()

@@ -29,8 +29,10 @@ use crate::config::Config;
 use crate::digest::{Expected, Problem, Wanted};
 use crate::object::{Metadata, StoredHeaders};
 use crate::raft::{self, Node};
-use crate::store::{Change, Command, Expiring, Next, Outcome, Progress, Store, to_millis};
-use crate::target::{Target, decode, encode, to_url};
+use crate::store::{
+    Change, Command, Expiring, Next, Outcome, Progress, State as Found, Store, to_millis,
+};
+use crate::target::{Target, collections_above, decode, encode, to_url};
 use crate::upload::{self, Uploads};
 
 const REVISION: HeaderName = HeaderName::from_static("revision");
@@ -40,6 +42,10 @@ const TOMBSTONE: HeaderName = HeaderName::from_static("tombstone");
 /// Tells caches that the answer depends on what the client accepts.
 const VARIES: HeaderValue = HeaderValue::from_static("Accept-Encoding");
 const LONG_POLL: HeaderName = HeaderName::from_static("long-poll");
+
+/// How many collections an object can be in. All of them can come into being with it, so one request
+/// could create thousands otherwise.
+const DEEPEST: usize = 100;
 
 /// How long a long-poll waits before it answers that there is nothing new. Many proxies
 /// break connections that are silent for a minute.
@@ -376,6 +382,12 @@ impl App {
         idempotency_key: Option<String>,
         request: Request,
     ) -> Result<(Outcome, String), Error> {
+        if collections_above(&path).nth(DEEPEST).is_some() {
+            return Err(Error::Refused(
+                StatusCode::BAD_REQUEST,
+                format!("An object can't be in more than {DEEPEST} collections"),
+            ));
+        }
         if request.headers().contains_key(CONTENT_RANGE) {
             // Storing a part as if it were the whole object would lose data.
             return Err(Error::Refused(
@@ -501,12 +513,15 @@ impl App {
                 response.headers_mut().insert(LINK, link_to(progress)?);
                 response
             }
-            Next::Change(Change { path, object }, progress) => {
-                let mut response = match object {
-                    Some((metadata, body)) => {
+            Next::Change(Change { path, state }, progress) => {
+                let mut response = match state {
+                    Found::Object(metadata, body) => {
                         object_response(StatusCode::OK, &wishes, metadata, body).await?
                     }
-                    None => (StatusCode::NO_CONTENT, [(TOMBSTONE, path.clone())]).into_response(),
+                    Found::Collection => StatusCode::NO_CONTENT.into_response(),
+                    Found::Deleted => {
+                        (StatusCode::NO_CONTENT, [(TOMBSTONE, path.clone())]).into_response()
+                    }
                 };
                 let headers = response.headers_mut();
                 headers.insert(REVISION, progress.read.into());
@@ -753,6 +768,14 @@ fn status(outcome: &Outcome) -> Result<StatusCode, Error> {
         Outcome::KeyReused => Err(Error::Refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Another request has used this Idempotency-Key".to_owned(),
+        )),
+        Outcome::Conflict { path } => Err(Error::Refused(
+            StatusCode::CONFLICT,
+            if path.ends_with('/') {
+                format!("There is a collection {path}, so there can't be an object of that name")
+            } else {
+                format!("{path} is an object, so there can't be anything below it")
+            },
         )),
         Outcome::Replaced | Outcome::Deleted => Ok(StatusCode::NO_CONTENT),
         Outcome::Nothing | Outcome::Expired => {

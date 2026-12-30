@@ -24,7 +24,7 @@ pub mod simulation;
 const MAGIC: [u8; 8] = *b"\x89stashdb";
 /// The version of everything in both files. Increase it when older versions of stashdb couldn't
 /// read a file anymore, or this one couldn't read older files.
-const FORMAT: u32 = 7;
+const FORMAT: u32 = 8;
 /// As much as redb's pages, so that they stay aligned with the pages of the system.
 const HEADER_LENGTH: usize = 4096;
 /// How the files began before they had a header of ours.
@@ -203,8 +203,8 @@ mod tests {
     fn files_begin_with_the_header() {
         let directory = TempDir::new().unwrap();
         for (kind, start) in [
-            (Kind::Data, b"\x89stashdbdata\0\0\0\x07"),
-            (Kind::Log, b"\x89stashdblog \0\0\0\x07"),
+            (Kind::Data, b"\x89stashdbdata\0\0\0\x08"),
+            (Kind::Log, b"\x89stashdblog \0\0\0\x08"),
         ] {
             let file = directory.path().join(format!("{kind:?}"));
             for _ in 0..2 {
@@ -227,7 +227,7 @@ mod tests {
         newer[15] += 1;
         let error = refusal(&newer);
         assert!(error.contains("different version"), "{error}");
-        assert!(error.contains("has format 8"), "{error}");
+        assert!(error.contains("has format 9"), "{error}");
 
         let mut log = content.clone();
         log[8..12].copy_from_slice(b"log ");

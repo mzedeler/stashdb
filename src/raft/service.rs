@@ -88,24 +88,24 @@ async fn handle(
     let body = request.into_body();
     let raft = &core.raft;
     match path.as_str() {
-        "/v1/append" => {
+        "/v2/append" => {
             let answer = raft.append_entries(read(body).await?).await?;
             let answer: Result<Option<LogId>, openraft::raft::StreamAppendError<Types>> =
                 answer.map_err(Into::into);
             reply(&answer)
         }
-        "/v1/vote" => reply(&raft.vote(read(body).await?).await?),
-        "/v1/pre-vote" => reply(&raft.pre_vote(read(body).await?).await?),
-        "/v1/transfer-leader" => reply(&raft.handle_transfer_leader(read(body).await?).await?),
-        "/v1/snapshot" => {
+        "/v2/vote" => reply(&raft.vote(read(body).await?).await?),
+        "/v2/pre-vote" => reply(&raft.pre_vote(read(body).await?).await?),
+        "/v2/transfer-leader" => reply(&raft.handle_transfer_leader(read(body).await?).await?),
+        "/v2/snapshot" => {
             let _turn = service.receiving.lock().await;
             let (vote, snapshot) = receive_snapshot(service.data_dir.clone(), body).await?;
             tracing::info!("received a snapshot");
             reply(&raft.install_full_snapshot(vote, snapshot).await?)
         }
-        "/v1/submit" => reply(&core.submit_here(read(body).await?).await),
-        "/v1/servers" => reply(&core.change_here(read(body).await?).await),
-        "/v1/read" => reply(&core.read_here().await),
+        "/v2/submit" => reply(&core.submit_here(read(body).await?).await),
+        "/v2/servers" => reply(&core.change_here(read(body).await?).await),
+        "/v2/read" => reply(&core.read_here().await),
         _ => Err(Refusal::Broken(format!("{path} is not known"))),
     }
 }

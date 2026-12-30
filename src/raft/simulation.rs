@@ -33,7 +33,7 @@ use crate::condition::Condition;
 use crate::config::Cluster;
 use crate::disk::simulation::Disk;
 use crate::object::{Metadata, StoredHeaders};
-use crate::store::{Command, Next, Outcome, Progress, Store};
+use crate::store::{Command, Next, Outcome, Progress, State, Store};
 
 const SERVERS: [u64; 3] = [1, 2, 3];
 const LISTS: [&str; 3] = ["/a", "/b", "/c/d"];
@@ -189,9 +189,14 @@ fn feed(store: &Store) -> Vec<(u64, String, List)> {
         while let Next::Change(change, next) =
             store.next_change(collection, progress, true).unwrap()
         {
-            let (_, body) = change.object.unwrap();
-            feed.push((next.read, change.path, decode(&body.unwrap())));
             progress = next;
+            match change.state {
+                State::Object(_, body) => {
+                    feed.push((next.read, change.path, decode(&body.unwrap())));
+                }
+                State::Collection => assert_eq!(change.path, "/c/"),
+                State::Deleted => panic!("nobody deletes anything"),
+            }
         }
     }
     feed

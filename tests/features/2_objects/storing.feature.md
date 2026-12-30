@@ -114,20 +114,20 @@ That the old body is removed from the disk too is checked by
 
 ## Rule: Objects don't affect each other
 
-Paths look like a directory tree, but objects don't contain each other: both `/b` and `/b/1`
-can exist, with or without the other.
+Paths look like a directory tree, and like there, `/b` and `/b/1` can't both be objects. See [What a
+collection contains](../4_collections/contents.feature.md). Apart from that, every object is on its own.
 
 Long random sequences of writes are compared with a much simpler model of the store in
 [`behaves_like_a_simple_model`](../../../src/store.rs).
 
-### Scenario: Several objects, some on top of others
+### Scenario: Several objects on different levels
 
 * Given the object `/a` contains `1`
-* And the object `/b` contains `2`
+* And the object `/b/c/1` contains `2`
 * And the object `/b/1` contains `3`
 * And the object `/b/2` contains `4`
 * Then GET `/a` returns `1`
-* And GET `/b` returns `2`
+* And GET `/b/c/1` returns `2`
 * And GET `/b/1` returns `3`
 * And GET `/b/2` returns `4`
 
