@@ -14,17 +14,21 @@ Every setting is an option and an environment variable. The option wins.
 | `--keep-idempotency-keys` | `STASHDB_KEEP_IDEMPOTENCY_KEYS` | `1d`             |
 | `--cluster`               | `STASHDB_CLUSTER`               | a single server  |
 | `--server`                | `STASHDB_SERVER`                |                  |
+| `--cluster-ca`            | `STASHDB_CLUSTER_CA`            | no encryption    |
+| `--cluster-certificate`   | `STASHDB_CLUSTER_CERTIFICATE`   |                  |
+| `--cluster-key`           | `STASHDB_CLUSTER_KEY`           |                  |
 
 `--keep-tombstones` is explained in [Deletions](../4_collections/deletions.feature.md), and
 `--keep-idempotency-keys` in [Repeating a POST](../4_collections/repeating_a_post.feature.md).
 
-The last two are for several servers that work together, see [Forming a
-cluster](../6_clusters/forming_a_cluster.feature.md).
+The others are for several servers that work together, see [Forming a
+cluster](../6_clusters/forming_a_cluster.feature.md) and [Encryption between the
+servers](../6_clusters/encryption.feature.md).
 
 With port 0 the system picks a free port. Set `RUST_LOG` to change how much is logged.
 
-There is no encryption or access control yet, which is why only the same machine can reach
-the server by default.
+There is no encryption or access control for clients yet, which is why only the same machine can
+reach the server by default.
 
 ## Rule: Starting
 

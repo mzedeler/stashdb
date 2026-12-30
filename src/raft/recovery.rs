@@ -10,14 +10,19 @@ use anyhow::Context;
 use tokio::task::spawn_blocking;
 
 use super::log::Log;
-use super::network::Peers;
+use super::network::{CallError, Peers};
 use super::state::State;
+use super::tls::Identity;
 use super::{Member, check_consistency};
+use crate::config::Certificates;
 use crate::store::Store;
 
 /// Makes a server that isn't running the only member of its cluster. Returns which servers
 /// have been forgotten.
-pub async fn forget_other_servers(data_dir: &Path) -> anyhow::Result<Vec<u64>> {
+pub async fn forget_other_servers(
+    data_dir: &Path,
+    certificates: Option<&Certificates>,
+) -> anyhow::Result<Vec<u64>> {
     anyhow::ensure!(
         data_dir.join("log.redb").is_file() && data_dir.join("stashdb.redb").is_file(),
         "there is no data in {}",
@@ -50,15 +55,27 @@ pub async fn forget_other_servers(data_dir: &Path) -> anyhow::Result<Vec<u64>> {
         .collect();
     anyhow::ensure!(!others.is_empty(), "there are no other servers");
 
-    let peers = Peers::new(Default::default());
+    let identity = certificates
+        .map(|files| Identity::load(files, None))
+        .transpose()?;
+    let peers = Peers::new(Default::default(), identity);
     for (other, member) in &others {
-        if let Ok(status) = peers.status_at(*other, &member.address).await {
-            anyhow::ensure!(
+        match peers.status_at(*other, &member.address).await {
+            Ok(status) => anyhow::ensure!(
                 !status.leads,
                 "the cluster works, with server {} as its leader. Remove servers that are lost \
                  from it instead",
                 status.server
-            );
+            ),
+            // Another program uses the address now.
+            Err(CallError::Refused(..)) => {}
+            // It may be a server that wants a certificate, so the cluster may work.
+            Err(CallError::NotSent(_) | CallError::NoAnswer(_)) => anyhow::ensure!(
+                !Peers::is_in_use(&member.address).await,
+                "server {other} is running at {}, but doesn't tell how it is. If the cluster is \
+                 encrypted, this needs the same certificates as usual. Otherwise, stop that server",
+                member.address
+            ),
         }
     }
 

@@ -13,6 +13,7 @@ mod service;
 #[cfg(test)]
 mod simulation;
 mod state;
+mod tls;
 #[cfg(not(test))]
 mod transport;
 #[cfg(test)]
@@ -41,6 +42,7 @@ use self::network::{CallError, Peers};
 pub use self::recovery::forget_other_servers;
 use self::service::Service;
 use self::state::State;
+use self::tls::Identity;
 use crate::config::Cluster;
 use crate::snapshot;
 use crate::store::{Command, Outcome, Store};
@@ -194,13 +196,20 @@ impl Node {
             Some(cluster) => cluster.addresses.clone(),
             None => BTreeMap::from([(server, String::new())]),
         };
+        let identity = match cluster {
+            Some(Cluster {
+                certificates: Some(files),
+                ..
+            }) => Some(Identity::load(files, Some(&addresses[&server]))?),
+            _ => None,
+        };
         let listener = match cluster {
             Some(_) => {
                 let address = &addresses[&server];
                 let listener = transport::listen(address)
                     .await
                     .with_context(|| format!("can't listen on {address} for the cluster"))?;
-                Some(listener)
+                Some(tls::Listener::new(listener, identity.clone()))
             }
             None => None,
         };
@@ -227,7 +236,7 @@ impl Node {
             max_in_snapshot_log_to_keep: u64::MAX,
             ..Config::default()
         };
-        let peers = Peers::new(addresses);
+        let peers = Peers::new(addresses, identity);
         let raft = Raft::new(
             server,
             Arc::new(config.validate()?),

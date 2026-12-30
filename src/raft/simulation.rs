@@ -135,6 +135,7 @@ async fn serve(server: u64, data_dir: PathBuf, history: Shared) -> turmoil::Resu
     let cluster = Cluster {
         server,
         addresses: SERVERS.map(|n| (n, format!("{}:4000", name(n)))).into(),
+        certificates: None,
     };
     let node = loop {
         match Node::start(&data_dir, Arc::clone(&store), Some(&cluster)).await {

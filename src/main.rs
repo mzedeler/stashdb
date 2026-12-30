@@ -21,7 +21,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     if config.forget_other_servers {
-        let forgotten = stashdb::raft::forget_other_servers(&config.data_dir).await?;
+        let forgotten =
+            stashdb::raft::forget_other_servers(&config.data_dir, config.certificates().as_ref())
+                .await?;
         tracing::info!("servers {forgotten:?} have been forgotten. This server can continue alone");
         return Ok(());
     }

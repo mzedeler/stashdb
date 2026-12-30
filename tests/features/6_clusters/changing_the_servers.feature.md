@@ -9,6 +9,9 @@ curl -X PUT http://10.0.0.1:4000/servers/4 -d 10.0.0.4:4000       # add server 4
 curl -X DELETE http://10.0.0.1:4000/servers/2                     # remove server 2
 ```
 
+If the cluster is encrypted, use `https` and
+[give `curl` a certificate](encryption.feature.md).
+
 Both commands can be repeated without harm, for example after a `503` or `504`.
 
 Change one server at a time. To replace one that is broken, remove it first, and then add the

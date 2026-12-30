@@ -22,9 +22,10 @@ stashdb --listen 10.0.0.2:3000 --cluster $SERVERS --server 2   # on the second
 stashdb --listen 10.0.0.3:3000 --cluster $SERVERS --server 3   # on the third
 ```
 
-The addresses in the list are for the servers to talk to each other. **They are not protected
-yet: anybody who can reach them can read and change everything.** Use a private network.
-Clients use the addresses in `--listen`.
+The addresses in the list are for the servers to talk to each other. **Unless you give the servers
+certificates, anybody who can reach these addresses can read and change everything.** Use a private
+network, or see [Encryption between the servers](encryption.feature.md). Clients use the addresses
+in `--listen`.
 
 The leader sends every object to all other servers, and the next change waits until enough of them
 have it. So the connections decide how fast you can write. They need at least 1 Mbit/s for each server

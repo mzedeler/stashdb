@@ -50,6 +50,8 @@ chapters in order, or pick what you need.
 
 - [Forming a cluster](6_clusters/forming_a_cluster.feature.md): how to start several servers that
   work together
+- [Encryption between the servers](6_clusters/encryption.feature.md): certificates, for servers
+  that don't share a private network
 - [Using a cluster](6_clusters/using_a_cluster.feature.md): every server gives the same answers
 - [Changing the servers](6_clusters/changing_the_servers.feature.md): adding, removing and
   replacing them
@@ -59,15 +61,16 @@ chapters in order, or pick what you need.
 
 ## For developers
 
-| What                                          | Where                        |
-|-----------------------------------------------|------------------------------|
-| The meaning of each step in the scenarios     | `tests/cucumber/steps.rs`    |
-| Clusters, and what can happen to them         | `tests/cucumber/cluster.rs`  |
-| The state of a scenario, and its HTTP client  | `tests/cucumber/world.rs`    |
-| Details that are hard to see from the outside | the tests in each `src` file |
-| Broken networks, and crashes at bad moments   | `src/raft/simulation.rs`     |
-| How Markdown becomes Gherkin                  | `tests/cucumber/markdown.rs` |
-| Checks that this documentation is complete    | `tests/documentation.rs`     |
+| What                                          | Where                         |
+|-----------------------------------------------|-------------------------------|
+| The meaning of each step in the scenarios     | `tests/cucumber/steps.rs`     |
+| Clusters, and what can happen to them         | `tests/cucumber/cluster.rs`   |
+| Certificates for the scenarios                | `tests/cucumber/authority.rs` |
+| The state of a scenario, and its HTTP client  | `tests/cucumber/world.rs`     |
+| Details that are hard to see from the outside | the tests in each `src` file  |
+| Broken networks, and crashes at bad moments   | `src/raft/simulation.rs`      |
+| How Markdown becomes Gherkin                  | `tests/cucumber/markdown.rs`  |
+| Checks that this documentation is complete    | `tests/documentation.rs`      |
 
 ```sh
 cargo test                                     # everything, except for slow scenarios

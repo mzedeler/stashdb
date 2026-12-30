@@ -76,7 +76,9 @@ cluster, they can't tell that it has ended, and go on as a second one.
 ## Rule: It is refused when it isn't necessary
 
 The command asks the other servers whether the cluster works. It can only ask those that it can
-reach, so don't rely on that.
+reach, so don't rely on that. An [encrypted cluster](encryption.feature.md) only answers if the
+command gets the same certificates as the server. When something accepts connections at the address
+of another server, but doesn't answer, the command refuses to go on.
 
 ### Scenario: The other servers still work
 
@@ -89,6 +91,16 @@ reach, so don't rely on that.
 * Then the server has exited with an error mentioning `the cluster works`
 * When that server is started again
 * Then the cluster consists of servers 1, 2 and 3
+
+### Scenario: The certificates are missing
+
+* Given an encrypted cluster of 3 servers
+* When server 3 is killed
+* And another server leads
+* And I try to make server 3 forget the other servers without giving certificates
+* Then the server has exited with an error mentioning `this needs the same certificates as usual`
+* When I try to make server 3 forget the other servers
+* Then the server has exited with an error mentioning `the cluster works`
 
 ### Scenario: The server is still running
 

@@ -26,7 +26,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
+use tower_service::Service;
 
+use super::tls::{Connector, Identity};
 use super::{LogId, Member, Status, Types, transport};
 use crate::snapshot::Snapshot;
 
@@ -46,7 +48,7 @@ const LARGEST_ANSWER: usize = 1024 * 1024;
 /// All servers of the cluster, and connections to them.
 #[derive(Clone)]
 pub struct Peers {
-    client: Client<transport::Connector, Body>,
+    client: Client<Connector, Body>,
     /// What this server was started with.
     configured: Arc<BTreeMap<u64, String>>,
     book: Arc<Mutex<AddressBook>>,
@@ -76,9 +78,10 @@ pub enum CallError {
 }
 
 impl Peers {
-    pub fn new(addresses: BTreeMap<u64, String>) -> Self {
+    pub fn new(addresses: BTreeMap<u64, String>, identity: Option<Identity>) -> Self {
+        let connector = Connector::new(transport::connector(CONNECTING), identity);
         Self {
-            client: Client::builder(TokioExecutor::new()).build(transport::connector(CONNECTING)),
+            client: Client::builder(TokioExecutor::new()).build(connector),
             configured: Arc::new(addresses),
             book: Arc::default(),
         }
@@ -143,6 +146,14 @@ impl Peers {
         let answer = self.send(server, request, Body::empty(), ANSWERING).await?;
         serde_json::from_slice(&answer)
             .map_err(|error| CallError::Refused(server, error.to_string()))
+    }
+
+    /// Whether anything accepts connections at an address, encrypted or not.
+    pub async fn is_in_use(address: &str) -> bool {
+        let Ok(uri) = format!("http://{address}").parse() else {
+            return false;
+        };
+        transport::connector(CONNECTING).call(uri).await.is_ok()
     }
 
     /// Sends a request and waits for the answer.

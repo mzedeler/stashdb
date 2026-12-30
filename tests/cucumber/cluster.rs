@@ -9,6 +9,7 @@ use std::time::Duration;
 use cucumber::{given, then, when};
 use tokio::time::{Instant, sleep};
 
+use crate::authority::Authority;
 use crate::server::{Exit, Server};
 use crate::world::{Reply, World};
 
@@ -25,6 +26,8 @@ pub struct Cluster {
     /// The server that something has happened to.
     victim: Option<u64>,
     is_frozen: bool,
+    /// Signs the certificates of the servers, if the cluster is encrypted.
+    authority: Option<Authority>,
 }
 
 /// An address that other servers can be told about before it is used.
@@ -50,11 +53,73 @@ impl Cluster {
             current: 1,
             victim: None,
             is_frozen: false,
+            authority: None,
         }
     }
 
     fn data_dir(&self, number: u64) -> PathBuf {
         self.directory.join(number.to_string())
+    }
+
+    fn certificate_dir(&self, number: u64) -> PathBuf {
+        self.directory.join(format!("certificates-{number}"))
+    }
+
+    /// The options for the files of a server, which are made if there are none.
+    fn certificate_options(&self, number: u64) -> Vec<String> {
+        let Some(authority) = &self.authority else {
+            return Vec::new();
+        };
+        let directory = self.certificate_dir(number);
+        if !directory.exists() {
+            authority.issue(&directory, "127.0.0.1", false);
+        }
+        [
+            ("--cluster-ca", "ca.pem"),
+            ("--cluster-certificate", "server.pem"),
+            ("--cluster-key", "server.key"),
+        ]
+        .into_iter()
+        .flat_map(|(option, file)| {
+            [
+                option.to_owned(),
+                directory.join(file).display().to_string(),
+            ]
+        })
+        .collect()
+    }
+
+    /// Restarts all servers, but never more than one at a time.
+    async fn restart_in_turn(&mut self) {
+        for number in self.servers.keys().copied().collect::<Vec<_>>() {
+            self.servers.remove(&number).unwrap().stop().await;
+            self.start(number).await;
+            self.leader().await;
+        }
+    }
+
+    /// Reaches the address that is for the servers. Shows the certificate of one, if there are
+    /// any.
+    fn internal_client(&self, number: u64) -> reqwest::ClientBuilder {
+        let client = reqwest::Client::builder().no_proxy();
+        if self.authority.is_none() {
+            return client;
+        }
+        let read = |file| std::fs::read(self.certificate_dir(number).join(file)).unwrap();
+        let authorities = reqwest::Certificate::from_pem_bundle(&read("ca.pem")).unwrap();
+        let identity = [read("server.pem"), read("server.key")].concat();
+        client
+            .tls_certs_only(authorities)
+            .identity(reqwest::Identity::from_pem(&identity).unwrap())
+    }
+
+    fn internal_url(&self, number: u64) -> String {
+        let scheme = if self.authority.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}", self.addresses[&number])
     }
 
     async fn try_start(&mut self, number: u64) -> Result<(), Exit> {
@@ -63,13 +128,15 @@ impl Cluster {
             .iter()
             .map(|(number, address)| format!("{number}={address}"))
             .collect();
-        let options = [
+        let mut options = [
             "--cluster",
             &servers.join(","),
             "--server",
             &number.to_string(),
         ]
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .to_vec();
+        options.extend(self.certificate_options(number));
         let server = Server::start(&self.data_dir(number), &options, &[]).await?;
         self.servers.insert(number, server);
         Ok(())
@@ -86,9 +153,9 @@ impl Cluster {
     }
 
     async fn status(&self, number: u64) -> Option<serde_json::Value> {
-        let url = format!("http://{}/status", self.addresses[&number]);
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        let url = format!("{}/status", self.internal_url(number));
+        let client = self
+            .internal_client(number)
             .timeout(Duration::from_secs(1))
             .build()
             .unwrap();
@@ -245,8 +312,9 @@ async fn lose_servers(world: &mut World, first: u64, second: u64) {
 impl Cluster {
     /// Runs the server with an option that makes it exit instead of serving.
     async fn forget_others(&self, number: u64) -> Exit {
-        let option = "--forget-other-servers".to_owned();
-        let result = Server::start(&self.data_dir(number), &[option], &[]).await;
+        let mut options = self.certificate_options(number);
+        options.push("--forget-other-servers".to_owned());
+        let result = Server::start(&self.data_dir(number), &options, &[]).await;
         result.expect_err("the server should have exited")
     }
 }
@@ -375,12 +443,9 @@ async fn stops_by_itself(world: &mut World) {
 /// Sends a request to the address that is for the servers.
 async fn administrate(world: &mut World, method: reqwest::Method, number: u64) {
     let cluster = world.cluster();
-    let url = format!(
-        "http://{}/servers/{number}",
-        cluster.addresses[&cluster.current]
-    );
+    let url = format!("{}/servers/{number}", cluster.internal_url(cluster.current));
     let address = cluster.addresses.get(&number).cloned().unwrap_or_default();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = cluster.internal_client(cluster.current).build().unwrap();
     let response = client.request(method, url).body(address).send().await;
     let response = response.unwrap();
     let reply = Reply {
@@ -527,4 +592,159 @@ async fn large_objects_are_there(world: &mut World, collection: String, count: u
         let body = &world.reply().body;
         assert!(*body == vec![number as u8; size << 20], "object {number}");
     }
+}
+
+// Encryption
+
+#[given(regex = r"^an encrypted cluster of (\d+) servers$")]
+async fn encrypted_cluster(world: &mut World, size: u64) {
+    incomplete_encrypted_cluster(world, size, size).await;
+    world.cluster().leader().await;
+}
+
+#[given(
+    regex = r"^an encrypted cluster of (\d+) servers, of which only the first (\d+) have been started$"
+)]
+async fn incomplete_encrypted_cluster(world: &mut World, size: u64, started: u64) {
+    let mut cluster = Cluster::new(world.cluster_dir(), size);
+    cluster.authority = Some(Authority::new());
+    for number in 1..=started {
+        cluster.start(number).await;
+    }
+    world.cluster = Some(cluster);
+}
+
+#[when("all servers are killed, and started again with certificates")]
+async fn begin_encryption(world: &mut World) {
+    world.cluster().authority = Some(Authority::new());
+    restart_all(world).await;
+}
+
+#[when("each server in turn is restarted with a new certificate")]
+async fn renew_certificates(world: &mut World) {
+    let cluster = world.cluster();
+    let authority = cluster.authority.as_ref().unwrap();
+    for number in cluster.servers.keys() {
+        authority.issue(&cluster.certificate_dir(*number), "127.0.0.1", false);
+    }
+    cluster.restart_in_turn().await;
+}
+
+#[when("the authority is replaced in three rounds")]
+async fn replace_authority(world: &mut World) {
+    let cluster = world.cluster();
+    let new = Authority::new();
+    let old = cluster.authority.as_ref().unwrap();
+    let both = old.certificate() + &new.certificate();
+    let directories: Vec<_> = cluster
+        .servers
+        .keys()
+        .map(|number| cluster.certificate_dir(*number))
+        .collect();
+
+    for directory in &directories {
+        std::fs::write(directory.join("ca.pem"), &both).unwrap();
+    }
+    cluster.restart_in_turn().await;
+    for directory in &directories {
+        new.issue(directory, "127.0.0.1", false);
+        std::fs::write(directory.join("ca.pem"), &both).unwrap();
+    }
+    cluster.restart_in_turn().await;
+    for directory in &directories {
+        std::fs::write(directory.join("ca.pem"), new.certificate()).unwrap();
+    }
+    cluster.restart_in_turn().await;
+    cluster.authority = Some(new);
+}
+
+#[when(regex = r"^server (\d+) is started with files from another authority$")]
+async fn start_stranger(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    Authority::new().issue(&cluster.certificate_dir(number), "127.0.0.1", false);
+    cluster.start(number).await;
+}
+
+#[when(regex = r"^server (\d+) is started without certificates$")]
+async fn start_unencrypted(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let authority = cluster.authority.take();
+    cluster.start(number).await;
+    cluster.authority = authority;
+}
+
+#[when(regex = r#"^I try to start server (\d+) with a certificate (.*)$"#)]
+async fn try_certificate(world: &mut World, number: u64, kind: String) {
+    let cluster = world.cluster();
+    let directory = cluster.certificate_dir(number);
+    let authority = cluster.authority.as_ref().unwrap();
+    match kind.as_str() {
+        "that has expired" => {
+            authority.issue(&directory, "127.0.0.1", true);
+        }
+        "from another authority" => {
+            Authority::new().issue(&directory, "127.0.0.1", false);
+            std::fs::write(directory.join("ca.pem"), authority.certificate()).unwrap();
+        }
+        "that belongs to another key" => {
+            authority.issue(&directory, "127.0.0.1", false);
+            let certificate = std::fs::read(directory.join("server.pem")).unwrap();
+            authority.issue(&directory, "127.0.0.1", false);
+            std::fs::write(directory.join("server.pem"), certificate).unwrap();
+        }
+        _ => {
+            let host = kind
+                .strip_prefix("for \"")
+                .and_then(|kind| kind.strip_suffix('"'));
+            authority.issue(&directory, host.expect("no such certificate"), false);
+        }
+    }
+    world.failure = cluster.try_start(number).await.err();
+}
+
+#[when(
+    regex = r"^I try to make server (\d+) forget the other servers without giving certificates$"
+)]
+async fn try_to_forget_unencrypted(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let authority = cluster.authority.take();
+    let exit = cluster.forget_others(number).await;
+    cluster.authority = authority;
+    world.failure = Some(exit);
+}
+
+/// Asks for the status, like the servers and `curl` do.
+async fn ask(client: reqwest::ClientBuilder, url: String) -> reqwest::Result<reqwest::Response> {
+    let client = client.timeout(Duration::from_secs(5)).build().unwrap();
+    client.get(url + "/status").send().await
+}
+
+#[then(regex = r"^server (\d+) answers somebody with a certificate$")]
+async fn answers_with_certificate(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let answer = ask(
+        cluster.internal_client(number),
+        cluster.internal_url(number),
+    )
+    .await;
+    assert_eq!(answer.unwrap().status(), 200);
+}
+
+#[then(regex = r"^server (\d+) doesn't answer somebody without a certificate$")]
+async fn refuses_without_certificate(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let authority = std::fs::read(cluster.certificate_dir(number).join("ca.pem")).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .tls_certs_only([reqwest::Certificate::from_pem(&authority).unwrap()]);
+    let answer = ask(client, cluster.internal_url(number)).await;
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+#[then(regex = r"^server (\d+) doesn't answer somebody who doesn't encrypt$")]
+async fn refuses_unencrypted(world: &mut World, number: u64) {
+    let cluster = world.cluster();
+    let url = format!("http://{}", cluster.addresses[&number]);
+    let answer = ask(reqwest::Client::builder().no_proxy(), url).await;
+    assert!(answer.is_err(), "{answer:?}");
 }

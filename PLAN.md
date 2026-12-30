@@ -75,7 +75,7 @@ Features that may come later are in `BACKLOG.md`.
 | HTTP | `axum` on `tokio` |
 | Raft | `openraft` 0.10, pinned and kept inside one module (pre-1.0 API) |
 | Raft log and state | `redb` |
-| Node-to-node | `axum` and `hyper-util`, on a separate port. `rustls` comes with step 7 |
+| Node-to-node | `axum` and `hyper-util`, on a separate port, and `rustls` with `aws-lc-rs` |
 | Tests | `cucumber`, `proptest`, `turmoil`, `tempfile` |
 
 Dependencies are added in the step that first needs them.
@@ -118,6 +118,12 @@ Dependencies are added in the step that first needs them.
 17. Both database files begin with a header of 4 KiB that has a magic constant and the version of the
     format. redb gets the rest of the file, by way of its `StorageBackend`. See `src/disk.rs`.
 
+18. Nodes can encrypt their connections with TLS 1.3, where both sides show a certificate from an
+    authority that only serves this cluster. Every holder of a certificate is trusted fully, and
+    the certificate has to fit the address. With certificates, there is no way back to plain
+    connections, so nobody can force one. TLS wraps the transport in `src/raft/tls.rs`, and
+    the simulated clusters do without it.
+
 Three nodes survive one failure. Two nodes survive none.
 
 ### Timing
@@ -147,13 +153,13 @@ remains the default.
 3. **Collections (done).** Feed, tombstones, listing, `POST`, long polling.
 4. **Raft with one member (done).** Every scenario stays green.
 5. **Three nodes (done).** Elections, forwarding, failover, and snapshots for nodes that were away
-   for long. The cluster port has no protection until step 7.
+   for long.
 6. **Membership (done).** Adding, removing, replacing and moving nodes, and making a cluster of a
    single server with data.
 7. **Hardening.**
    - Done: compression, removal of old tombstones, a way to continue when most nodes are lost
-     forever, fault tests with `turmoil`, and paging of large listings.
-   - On hold: TLS, bearer auth, metrics, backup, and caching headers for objects.
+     forever, fault tests with `turmoil`, paging of large listings, and TLS between the servers.
+   - On hold: TLS and bearer auth for clients, metrics, backup, and caching headers for objects.
 
 ## Old bugs to guard against
 

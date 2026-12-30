@@ -44,12 +44,37 @@ pub struct Config {
 
     /// All servers of the cluster with a number and an address for each, including this one:
     /// 1=10.0.0.1:4000,2=10.0.0.2:4000,3=10.0.0.3:4000. The addresses are for the servers
-    /// to talk to each other, and must not be reachable by anybody else.
+    /// to talk to each other. Without certificates, nobody else may be able to reach them.
     #[arg(long, env = "STASHDB_CLUSTER", value_name = "SERVERS", requires = "server", value_parser = parse_servers)]
     pub cluster: Option<BTreeMap<u64, String>>,
 
+    /// Encrypts the connections between the servers. A PEM file with the certificate of the
+    /// authority that has signed those of all servers. It must not sign any others, because
+    /// whoever has one can read and change everything.
+    #[arg(long, env = "STASHDB_CLUSTER_CA", value_name = "FILE", requires_all = ["cluster_certificate", "cluster_key"])]
+    pub cluster_ca: Option<PathBuf>,
+
+    /// A PEM file with the certificate of this server, for its address in --cluster.
+    #[arg(
+        long,
+        env = "STASHDB_CLUSTER_CERTIFICATE",
+        value_name = "FILE",
+        requires = "cluster_ca"
+    )]
+    pub cluster_certificate: Option<PathBuf>,
+
+    /// A PEM file with the private key that belongs to the certificate.
+    #[arg(
+        long,
+        env = "STASHDB_CLUSTER_KEY",
+        value_name = "FILE",
+        requires = "cluster_ca"
+    )]
+    pub cluster_key: Option<PathBuf>,
+
     /// For when most servers of a cluster are lost forever: makes this one its only member, and
-    /// exits. Changes that only the lost servers had are lost. Needs only --data-dir.
+    /// exits. Changes that only the lost servers had are lost. Needs only --data-dir, and the
+    /// certificates if there are any.
     #[arg(long)]
     pub forget_other_servers: bool,
 
@@ -74,11 +99,35 @@ pub struct Cluster {
     pub server: u64,
     /// All servers, including this one.
     pub addresses: BTreeMap<u64, String>,
+    /// Without them, connections between the servers aren't encrypted.
+    pub certificates: Option<Certificates>,
+}
+
+/// Files that a server needs to talk to the others in secret.
+#[derive(Debug, Clone)]
+pub struct Certificates {
+    pub authority: PathBuf,
+    pub certificate: PathBuf,
+    pub key: PathBuf,
 }
 
 impl Config {
+    pub fn certificates(&self) -> Option<Certificates> {
+        // The options are only accepted together.
+        Some(Certificates {
+            authority: self.cluster_ca.clone()?,
+            certificate: self.cluster_certificate.clone()?,
+            key: self.cluster_key.clone()?,
+        })
+    }
+
     pub fn cluster(&self) -> anyhow::Result<Option<Cluster>> {
         let (Some(server), Some(addresses)) = (self.server, &self.cluster) else {
+            // Somebody expects encryption, but there is nothing to encrypt.
+            anyhow::ensure!(
+                self.cluster_ca.is_none(),
+                "--cluster-ca is only for servers with --cluster"
+            );
             return Ok(None);
         };
         anyhow::ensure!(
@@ -88,6 +137,7 @@ impl Config {
         Ok(Some(Cluster {
             server,
             addresses: addresses.clone(),
+            certificates: self.certificates(),
         }))
     }
 }

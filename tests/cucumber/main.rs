@@ -4,6 +4,7 @@
 //! skipped unless `STASHDB_PENDING=1` is set. Scenarios tagged `@slow` take up to a minute
 //! or need a lot of memory, and are skipped unless `STASHDB_SLOW=1` is set.
 
+mod authority;
 mod cluster;
 mod connection;
 mod markdown;
