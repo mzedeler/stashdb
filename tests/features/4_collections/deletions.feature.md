@@ -139,6 +139,28 @@ In a cluster, the setting of the server that leads counts. Give all servers the 
 * Then the status is 204
 * And there is no header `Tombstone`
 
+### Scenario: There are new objects before the missing tombstone
+
+The reader is told at once. If it got the new objects first, nothing would be left at the end of
+the feed to warn it.
+
+* Given a running server with `--keep-tombstones 1s`
+* And the object `/c/a` contains `1`
+* When I read the feed of `/c/` to the end
+* And the object `/c/b` contains `2`
+* And the object `/c/c` contains `3`
+* And I DELETE `/c/a`
+* And 2 seconds pass
+* And I follow the `next` link
+* Then the status is 410
+* When I follow the `first` link
+* Then the body is `2`
+* When I follow the `next` link
+* Then the body is `3`
+* When I follow the `next` link
+* Then the status is 204
+* And there is no header `Tombstone`
+
 ### Scenario: A reader that knows about the deletion
 
 * Given a running server with `--keep-tombstones 1s`
