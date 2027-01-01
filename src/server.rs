@@ -30,9 +30,10 @@ use crate::digest::{Expected, Problem, Wanted};
 use crate::object::{Metadata, StoredHeaders};
 use crate::raft::{self, Node};
 use crate::store::{
-    Change, Command, Expiring, Next, Outcome, Progress, State as Found, Store, to_millis,
+    Change, Command, Expiring, Next, Outcome, Progress, State as Found, Store, from_millis,
+    to_millis,
 };
-use crate::target::{Target, collections_above, decode, encode, to_url};
+use crate::target::{Target, collections_above, to_url};
 use crate::upload::{self, Uploads};
 
 const REVISION: HeaderName = HeaderName::from_static("revision");
@@ -50,10 +51,6 @@ const DEEPEST: usize = 100;
 /// How long a long-poll waits before it answers that there is nothing new. Many proxies
 /// break connections that are silent for a minute.
 const LONGEST_WAIT: Duration = Duration::from_secs(50);
-
-/// How many objects a listing has, unless the client asks for fewer or more.
-const USUAL_PAGE: usize = 1000;
-const LARGEST_PAGE: usize = 10_000;
 
 /// A server that has opened its data and claimed its port, but isn't serving yet.
 pub struct Server {
@@ -235,11 +232,13 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Result<Respons
             _ => Ok(method_not_allowed("GET, HEAD, PUT, DELETE")),
         },
         Target::Collection(path) => match *request.method() {
-            Method::GET | Method::HEAD => match query(&request)? {
-                Query::Feed(progress) => app.feed(path, progress, request).await,
-                Query::List(page) => app.list(path, page).await,
-            },
-            Method::POST => app.post(path, request).await,
+            Method::GET | Method::HEAD => app.feed(path, progress(&request)?, request).await,
+            Method::POST => {
+                if let Some((name, _)) = parameters(&request).next() {
+                    return Err(unknown_parameter(name));
+                }
+                app.post(path, request).await
+            }
             _ => Ok(method_not_allowed("GET, HEAD, POST")),
         },
     }
@@ -254,61 +253,39 @@ fn method_not_allowed(allowed: &'static str) -> Response {
         .into_response()
 }
 
-/// What to return about a collection. Unknown parameters are ignored.
-enum Query {
-    Feed(Progress),
-    List(Page),
+/// The names and values in the query string.
+fn parameters(request: &Request) -> impl Iterator<Item = (&str, &str)> {
+    let parameters = request.uri().query().unwrap_or_default().split('&');
+    parameters
+        .filter(|parameter| !parameter.is_empty())
+        .map(|parameter| parameter.split_once('=').unwrap_or((parameter, "")))
 }
 
-/// Which part of a listing to return.
-struct Page {
-    /// The name of the last object on the page before.
-    after: Option<String>,
-    limit: usize,
-    /// The revision of the first page.
-    begun: Option<u64>,
+/// Ignoring a parameter of a collection would give the client something else than it asked for.
+fn unknown_parameter(name: &str) -> Error {
+    Error::Refused(
+        StatusCode::BAD_REQUEST,
+        format!("Unknown parameter: {name}"),
+    )
 }
 
-fn query(request: &Request) -> Result<Query, Error> {
+/// How far the reader of a feed has come.
+fn progress(request: &Request) -> Result<Progress, Error> {
     let mut progress = Progress::default();
-    let mut is_list = false;
-    let mut page = Page {
-        after: None,
-        limit: USUAL_PAGE,
-        begun: None,
-    };
-    for parameter in request.uri().query().unwrap_or_default().split('&') {
-        let (name, value) = parameter.split_once('=').unwrap_or((parameter, ""));
-        let number = || {
-            value.parse::<u64>().map_err(|_| {
-                Error::Refused(
-                    StatusCode::BAD_REQUEST,
-                    "lastRevision, begun and limit must be numbers".to_owned(),
-                )
-            })
+    for (name, value) in parameters(request) {
+        let number = match name {
+            "lastRevision" => &mut progress.read,
+            "begun" => &mut progress.begun,
+            _ => return Err(unknown_parameter(name)),
         };
-        match name {
-            "list" => is_list = true,
-            "after" => page.after = Some(decode(value)),
-            "limit" => page.limit = number()?.clamp(0, LARGEST_PAGE as u64) as usize,
-            "lastRevision" => progress.read = number()?,
-            "begun" => {
-                progress.begun = number()?;
-                page.begun = Some(progress.begun);
-            }
-            _ => {}
-        }
+        *number = value.parse().map_err(|_| {
+            Error::Refused(
+                StatusCode::BAD_REQUEST,
+                "lastRevision and begun must be numbers".to_owned(),
+            )
+        })?;
     }
-    if !is_list {
-        return Ok(Query::Feed(progress));
-    }
-    if page.limit == 0 {
-        return Err(Error::Refused(
-            StatusCode::BAD_REQUEST,
-            "limit must be at least 1".to_owned(),
-        ));
-    }
-    Ok(Query::List(page))
+    Ok(progress)
 }
 
 impl App {
@@ -347,12 +324,12 @@ impl App {
     async fn put(&self, path: String, request: Request) -> Result<Response, Error> {
         let condition = condition(request.headers())?;
         let (outcome, etag) = self.store_body(path, condition, None, request).await?;
-        Ok((status(&outcome)?, [(ETAG, etag)]).into_response())
+        written(&outcome, &etag)
     }
 
     /// Adds an object with a generated name to a collection.
     async fn post(&self, collection: String, request: Request) -> Result<Response, Error> {
-        // Names start with the time, so that a listing is roughly in order of creation.
+        // Names start with the time, so that they sort roughly in order of creation.
         let mut path = format!("{collection}{}", Uuid::now_v7());
         let only_if_new = Condition {
             if_none_match: Some(Tags::Any),
@@ -362,12 +339,11 @@ impl App {
         let (outcome, etag) = self
             .store_body(path.clone(), only_if_new, key, request)
             .await?;
-        let status = status(&outcome)?;
-        if let Outcome::Repeated { path: first } = outcome {
+        let mut response = written(&outcome, &etag)?;
+        if let Outcome::Repeated { path: first, .. } = outcome {
             path = first;
         }
         let url = to_url(&path);
-        let mut response = (status, [(ETAG, etag)]).into_response();
         let headers = response.headers_mut();
         headers.insert(LINK, link(&url, "canonical")?);
         headers.insert(LOCATION, url.parse()?);
@@ -577,34 +553,6 @@ impl App {
             }
         }
     }
-
-    async fn list(&self, collection: String, page: Page) -> Result<Response, Error> {
-        self.node.catch_up().await.map_err(consensus)?;
-        let store = Arc::clone(&self.store);
-        let url = to_url(&collection);
-        let listing =
-            spawn_blocking(move || store.list(&collection, page.after.as_deref(), page.limit))
-                .await??;
-        let listing = listing.ok_or_else(|| Error::refused(StatusCode::NOT_FOUND))?;
-
-        // Changes while the client reads one page after the other have to be followed too.
-        let begun = page.begun.unwrap_or(listing.revision);
-        let last = listing.objects.last_key_value();
-        let next = last.filter(|_| listing.has_more).map(|(name, _)| {
-            let (limit, after) = (page.limit, encode(name));
-            format!("{url}?list&limit={limit}&begun={begun}&after={after}")
-        });
-        let mut response = axum::Json(listing.objects).into_response();
-        let headers = response.headers_mut();
-        headers.insert(REVISION, begun.into());
-        let changes = format!("{url}?lastRevision={begun}");
-        headers.append(LINK, link(&changes, "monitor")?);
-        if let Some(next) = next {
-            headers.append(LINK, link(&next, "next")?);
-        }
-        not_cached(&mut response);
-        Ok(response)
-    }
 }
 
 /// What a client would like the answer to be like.
@@ -761,10 +709,22 @@ fn not_cached(response: &mut Response) {
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
+/// The answer to a request that stores an object, unless it was refused.
+fn written(outcome: &Outcome, etag: &str) -> Result<Response, Error> {
+    let mut response = status(outcome)?.into_response();
+    let headers = response.headers_mut();
+    headers.insert(ETAG, etag.parse()?);
+    if let Some(modified) = outcome.modified() {
+        let modified = httpdate::fmt_http_date(from_millis(modified));
+        headers.insert(LAST_MODIFIED, modified.parse()?);
+    }
+    Ok(response)
+}
+
 fn status(outcome: &Outcome) -> Result<StatusCode, Error> {
     match outcome {
         // A repeated request gets the same answer as the first one.
-        Outcome::Created | Outcome::Repeated { .. } => Ok(StatusCode::CREATED),
+        Outcome::Created { .. } | Outcome::Repeated { .. } => Ok(StatusCode::CREATED),
         Outcome::KeyReused => Err(Error::Refused(
             StatusCode::UNPROCESSABLE_ENTITY,
             "Another request has used this Idempotency-Key".to_owned(),
@@ -777,7 +737,7 @@ fn status(outcome: &Outcome) -> Result<StatusCode, Error> {
                 format!("{path} is an object, so there can't be anything below it")
             },
         )),
-        Outcome::Replaced | Outcome::Deleted => Ok(StatusCode::NO_CONTENT),
+        Outcome::Replaced { .. } | Outcome::Deleted => Ok(StatusCode::NO_CONTENT),
         Outcome::Nothing | Outcome::Expired => {
             Err(anyhow::anyhow!("a command had no outcome").into())
         }

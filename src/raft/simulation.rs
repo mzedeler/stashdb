@@ -269,7 +269,7 @@ impl Client {
             idempotency_key: None,
         };
         match self.node.submit(command).await {
-            Ok(Outcome::Created | Outcome::Replaced) => {
+            Ok(Outcome::Created { .. } | Outcome::Replaced { .. }) => {
                 self.history().saw(self.server, path, &before, &list);
             }
             Ok(_) | Err(Error::NoLeader) => {

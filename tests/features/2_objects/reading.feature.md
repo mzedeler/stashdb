@@ -44,6 +44,9 @@ Use it to find out whether an object exists, how large it is, or whether it has 
 HTTP dates have a resolution of one second, so use the `ETag` to detect changes. Dates can be used in
 [conditions](../3_conditional_requests/conditional_reads.feature.md) too.
 
+The answers to `PUT` and [`POST`](../4_collections/adding_objects.feature.md) have it as well, so there is no
+need for a `GET` to learn it. Refused requests have no such header.
+
 ### Scenario: Last-Modified is the time of the PUT
 
 * Given the object `/a` contains `hello`
@@ -59,6 +62,29 @@ HTTP dates have a resolution of one second, so use the `ETag` to detect changes.
 * And the object `/a` contains `new`
 * And I GET `/a`
 * Then the header `Last-Modified` is not the one I remember
+
+### Scenario: PUT and GET agree on Last-Modified
+
+* When I PUT `old` to `/a`
+* Then the status is 201
+* And the header `Last-Modified` is within 5 seconds of now
+* When 2 seconds pass
+* And I PUT `new` to `/a`
+* Then the status is 204
+* When I remember the header `Last-Modified`
+* And 2 seconds pass
+* And I GET `/a`
+* Then the header `Last-Modified` is the one I remember
+
+### Scenario: A refused PUT has no Last-Modified
+
+* Given the object `/a` contains `old`
+* When I PUT `new` to `/a` with headers:
+  | Header        | Value |
+  |---------------|-------|
+  | If-None-Match | *     |
+* Then the status is 412
+* And there is no header `Last-Modified`
 
 ## Rule: Requests that mean nothing special to stashdb
 

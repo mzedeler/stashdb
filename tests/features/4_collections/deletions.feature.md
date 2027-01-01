@@ -90,12 +90,9 @@ removed, even if there is an object with the name of the collection by then.
 * And I GET `/c/`
 * Then the status is 204
 * And the header `Tombstone` is `/c/a`
-* When I GET `/c/?list`
-* Then the status is 200
-* And the body is the JSON:
-  ```json
-  {}
-  ```
+* When I follow the `next` link
+* Then the status is 204
+* And there is no `canonical` link
 
 ### Scenario: An object has taken the name of the collection
 

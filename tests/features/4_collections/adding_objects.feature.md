@@ -7,7 +7,7 @@
 curl -i http://127.0.0.1:3000/notes/ -H 'Content-Type: text/plain' -d 'Buy milk'
 ```
 
-Names begin with the time, so that a listing is roughly in order of creation.
+Names begin with the time, so that they sort roughly in order of creation.
 
 The collection doesn't have to exist, but there can't be an object of the same name, see [What a
 collection contains](contents.feature.md).
@@ -43,6 +43,14 @@ It has the stored headers, can be replaced and deleted, and appears in the feed.
 
 * When I POST `hello` to `/a/`
 * Then the header `Location` is the `canonical` link
+
+### Scenario: POST and GET agree on Last-Modified
+
+* When I POST `hello` to `/a/`
+* And I remember the header `Last-Modified`
+* And 2 seconds pass
+* And I follow the `canonical` link
+* Then the header `Last-Modified` is the one I remember
 
 ### Scenario: Headers are stored with a posted object
 

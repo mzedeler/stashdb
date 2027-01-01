@@ -1,19 +1,19 @@
 //! What is kept on disk.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
-use std::ops::{Bound, RangeInclusive};
+use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Context;
 use axum::body::Bytes;
 use redb::{
     Database, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -100,6 +100,10 @@ pub enum Expiring {
 /// How many things one command removes. Other changes have to wait for it.
 const EXPIRING_AT_ONCE: usize = 1000;
 
+pub fn from_millis(millis: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_millis(millis)
+}
+
 pub fn to_millis(time: SystemTime) -> u64 {
     time.duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
@@ -150,14 +154,22 @@ impl Command {
 pub enum Outcome {
     /// There was no command, only an entry that Raft needs for itself.
     Nothing,
-    Created,
-    Replaced,
+    Created {
+        #[serde(deserialize_with = "if_sent")]
+        modified: Option<u64>,
+    },
+    Replaced {
+        #[serde(deserialize_with = "if_sent")]
+        modified: Option<u64>,
+    },
     Deleted,
     NotFound,
     ConditionFailed,
     /// The same request has created this path before. Nothing was changed.
     Repeated {
         path: String,
+        #[serde(deserialize_with = "if_sent")]
+        modified: Option<u64>,
     },
     /// Another request has used the idempotency key.
     KeyReused,
@@ -166,6 +178,26 @@ pub enum Outcome {
     Conflict {
         path: String,
     },
+}
+
+impl Outcome {
+    /// When the version that the command has stored was modified, in milliseconds. That is only
+    /// known after the command was applied, see `Metadata::follow`. A server with version 3.0 doesn't
+    /// tell.
+    pub fn modified(&self) -> Option<u64> {
+        match self {
+            Outcome::Created { modified }
+            | Outcome::Replaced { modified }
+            | Outcome::Repeated { modified, .. } => *modified,
+            _ => None,
+        }
+    }
+}
+
+/// Reads the last field of an outcome, which isn't there if the leader has version 3.0. It must not
+/// be taken for a failure, because the change has been made. Version 3.0 ignores the field.
+fn if_sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::deserialize(deserializer).unwrap_or_default())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,16 +249,6 @@ pub enum Next {
     Expired,
     /// There is no such collection.
     NotFound,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Listing {
-    /// Following the feed from here gives everything that isn't in the listing.
-    pub revision: u64,
-    /// Paths by name within the collection. The names of collections end in a slash.
-    pub objects: BTreeMap<String, String>,
-    /// Whether there are more objects after these.
-    pub has_more: bool,
 }
 
 pub struct Store {
@@ -392,64 +414,6 @@ impl Store {
         Ok(Next::Change(Change { path, state }, progress))
     }
 
-    /// Returns what is in a collection in order of the names, if the collection exists. Begins
-    /// after a name, and stops after a number of objects and collections.
-    pub fn list(
-        &self,
-        collection: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> anyhow::Result<Option<Listing>> {
-        let transaction = self.database.begin_read()?;
-        if !exists(&transaction, collection)? {
-            return Ok(None);
-        }
-        let changes = transaction.open_table(CHANGES)?;
-        let horizons = transaction.open_table(HORIZONS)?;
-        let horizon = horizons
-            .get(collection)?
-            .map_or(0, |horizon| horizon.value());
-        let mut listing = Listing {
-            revision: last_revision(&changes, collection, horizon)?,
-            objects: BTreeMap::new(),
-            has_more: false,
-        };
-        let objects = transaction.open_table(OBJECTS)?;
-        // `0` comes after `/`, so this is after everything in a collection.
-        let end_of = |child: &str| Bound::Included(format!("{collection}{child}0"));
-        let after = after.unwrap_or_default();
-        let mut start = match after.split_once('/') {
-            Some((child, _)) => end_of(child),
-            None => Bound::Excluded(format!("{collection}{after}")),
-        };
-        'search: loop {
-            let range: (Bound<&str>, Bound<&str>) =
-                (start.as_ref().map(String::as_str), Bound::Unbounded);
-            for entry in objects.range(range)? {
-                let (path, _) = entry?;
-                let path = path.value();
-                let Some(name) = path.strip_prefix(collection) else {
-                    break 'search;
-                };
-                if listing.objects.len() == limit {
-                    listing.has_more = true;
-                    break 'search;
-                }
-                if let Some((child, _)) = name.split_once('/') {
-                    let name = format!("{child}/");
-                    let path = format!("{collection}{name}");
-                    listing.objects.insert(name, path);
-                    // Jump over everything that is further down.
-                    start = end_of(child);
-                    continue 'search;
-                }
-                listing.objects.insert(name.to_owned(), path.to_owned());
-            }
-            break;
-        }
-        Ok(Some(listing))
-    }
-
     /// Whether there is something from before a time.
     pub fn has_expired(&self, what: Expiring, before: u64) -> anyhow::Result<bool> {
         let transaction = self.database.begin_read()?;
@@ -553,11 +517,12 @@ fn apply(
     if let Some((metadata, key)) = key {
         let keys = transaction.open_table(KEYS)?;
         if let Some(first) = keys.get((collection, key.as_str()))? {
-            let (_, path, etag) = first.value();
+            let (modified, path, etag) = first.value();
             // The ETag covers everything that is stored.
             return Ok(if etag == metadata.etag {
                 Outcome::Repeated {
                     path: path.to_owned(),
+                    modified: Some(modified),
                 }
             } else {
                 Outcome::KeyReused
@@ -624,13 +589,14 @@ fn apply(
             if let Some(current) = &current {
                 metadata.follow(&current.metadata);
             }
+            let modified = Some(metadata.modified_millis());
             let encoded = postcard::to_stdvec(&Record { revision, metadata })?;
             objects.insert(path, encoded.as_slice())?;
             bodies.insert(path, body.as_ref())?;
             remove_tombstone(path)?;
             Ok(match current {
-                None => Outcome::Created,
-                Some(_) => Outcome::Replaced,
+                None => Outcome::Created { modified },
+                Some(_) => Outcome::Replaced { modified },
             })
         }
         Command::Delete { time, .. } => {
@@ -773,7 +739,7 @@ fn record_change(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::time::SystemTime;
+    use std::mem::discriminant;
 
     use proptest::prelude::*;
     use rand::rngs::StdRng;
@@ -806,7 +772,17 @@ mod tests {
     }
 
     fn run(store: &Store, command: Command) -> Outcome {
-        store.apply(&[command], b"").unwrap().remove(0)
+        let path = match &command {
+            Command::Put { path, .. } => path.clone(),
+            _ => String::new(),
+        };
+        let outcome = store.apply(&[command], b"").unwrap().remove(0);
+        // It tells what readers are told from now on.
+        if let Outcome::Created { modified } | Outcome::Replaced { modified } = &outcome {
+            let (metadata, _) = store.get(&path, |_| false).unwrap().unwrap();
+            assert_eq!(*modified, Some(metadata.modified_millis()));
+        }
+        outcome
     }
 
     fn body(store: &Store, path: &str) -> Option<Bytes> {
@@ -850,7 +826,7 @@ mod tests {
         assert!(size < 20 * 1024 * 1024, "the file grew to {size} bytes");
     }
 
-    fn feed(store: &Store, collection: &str) -> (Vec<Change>, u64) {
+    fn feed(store: &Store, collection: &str) -> Vec<Change> {
         let mut feed: Vec<Change> = Vec::new();
         let mut progress = Progress::default();
         loop {
@@ -861,54 +837,48 @@ mod tests {
                     progress = next;
                 }
                 Next::Expired => panic!("a feed expired while nothing happened"),
-                Next::End(_) | Next::NotFound => return (feed, progress.read),
+                Next::End(_) | Next::NotFound => return feed,
             }
         }
     }
 
-    /// Reads a listing in small pages. A collection that doesn't exist is empty.
-    fn list(store: &Store, collection: &str) -> Listing {
-        let mut all = Listing {
-            revision: 0,
-            objects: BTreeMap::new(),
-            has_more: false,
-        };
-        let mut after = None;
-        while let Some(page) = store.list(collection, after.as_deref(), 2).unwrap() {
-            assert!(page.objects.len() == 2 || !page.has_more);
-            all.revision = page.revision;
-            after = page.objects.last_key_value().map(|(name, _)| name.clone());
-            for (name, path) in page.objects {
-                assert!(all.objects.insert(name, path).is_none(), "listed twice");
-            }
-            if !page.has_more {
-                break;
-            }
-        }
-        all
-    }
-
-    /// Names that sort before and after the slash, next to collections.
+    /// The servers of a cluster are upgraded one after the other.
     #[test]
-    fn pages_skip_what_is_further_down() {
-        let directory = TempDir::new().unwrap();
-        let store = Store::open(directory.path()).unwrap();
-        for path in [
-            "/b", "/c/a/x", "/c/a/y/z", "/c/a-b/x", "/c/a-c", "/c/a0", "/c/a%2Fb", "/c/b/x",
-            "/c/c", "/c//x", "/c0", "/d",
-        ] {
-            let outcome = run(&store, put(path, "", Condition::default()));
-            assert_eq!(outcome, Outcome::Created);
+    fn outcomes_can_be_exchanged_with_version_3_0() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        enum Old {
+            Nothing,
+            Created,
+            Replaced,
+            Deleted,
+            NotFound,
+            ConditionFailed,
+            Repeated { path: String },
         }
-        let names: Vec<String> = list(&store, "/c/").objects.into_keys().collect();
-        assert_eq!(names, ["/", "a%2Fb", "a-b/", "a-c", "a/", "a0", "b/", "c"]);
-        let names: Vec<String> = list(&store, "/").objects.into_keys().collect();
-        assert_eq!(names, ["b", "c/", "c0", "d"]);
-        // It doesn't matter whether the last object still exists.
-        let page = store.list("/c/", Some("a-"), 10).unwrap().unwrap();
-        assert_eq!(page.objects.len(), 6);
-        let page = store.list("/c/", Some("a.b/"), 10).unwrap().unwrap();
-        assert_eq!(page.objects.len(), 4);
+        let path = || "/a".to_owned();
+        let pairs = |modified| {
+            [
+                (Old::Created, Outcome::Created { modified }),
+                (Old::Replaced, Outcome::Replaced { modified }),
+                (Old::Deleted, Outcome::Deleted),
+                (
+                    Old::Repeated { path: path() },
+                    Outcome::Repeated {
+                        path: path(),
+                        modified,
+                    },
+                ),
+            ]
+        };
+        for (old, new) in pairs(None) {
+            let sent = postcard::to_stdvec(&old).unwrap();
+            assert_eq!(postcard::from_bytes::<Outcome>(&sent).unwrap(), new);
+        }
+        for (old, new) in pairs(Some(1_800_000_000_000)) {
+            let sent = postcard::to_stdvec(&new).unwrap();
+            assert_eq!(postcard::from_bytes::<Old>(&sent).unwrap(), old);
+            assert_eq!(postcard::from_bytes::<Outcome>(&sent).unwrap(), new);
+        }
     }
 
     #[test]
@@ -925,17 +895,22 @@ mod tests {
             }
             run(&store, command)
         };
-        let repeated = |path: &str| Outcome::Repeated {
-            path: path.to_owned(),
+        let is_new = |outcome: &Outcome| matches!(outcome, Outcome::Created { .. });
+        let first = post("/c/1", "x", "k");
+        assert!(is_new(&first));
+        // With the time of the first one.
+        let repeated = Outcome::Repeated {
+            path: "/c/1".to_owned(),
+            modified: first.modified(),
         };
-        assert_eq!(post("/c/1", "x", "k"), Outcome::Created);
-        assert_eq!(post("/c/2", "x", "k"), repeated("/c/1"));
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(post("/c/2", "x", "k"), repeated);
         assert_eq!(post("/c/3", "y", "k"), Outcome::KeyReused);
-        assert_eq!(post("/c/4", "x", "other"), Outcome::Created);
-        assert_eq!(post("/d/1", "y", "k"), Outcome::Created);
+        assert!(is_new(&post("/c/4", "x", "other")));
+        assert!(is_new(&post("/d/1", "y", "k")));
         // Also when the object is gone.
         run(&store, delete("/c/1", Condition::default()));
-        assert_eq!(post("/c/5", "x", "k"), repeated("/c/1"));
+        assert_eq!(post("/c/5", "x", "k"), repeated);
         assert_eq!(body(&store, "/c/5"), None);
 
         let what = Expiring::IdempotencyKeys;
@@ -944,7 +919,7 @@ mod tests {
         assert!(store.has_expired(what, before).unwrap());
         run(&store, Command::Expire { what, before });
         assert!(!store.has_expired(what, before).unwrap());
-        assert_eq!(post("/c/6", "y", "k"), Outcome::Created);
+        assert!(is_new(&post("/c/6", "y", "k")));
 
         // Many are removed in several steps.
         for number in 0..EXPIRING_AT_ONCE {
@@ -1008,8 +983,10 @@ mod tests {
             for (path, expected) in &acknowledged {
                 assert!(body(&store, path) == *expected, "{path} is wrong");
             }
+            let feed = feed(&store, "/a/").into_iter();
+            let existing = feed.filter(|change| change.state != State::Deleted);
             assert!(
-                list(&store, "/a/").objects.len() <= 2,
+                existing.count() <= 2,
                 "there are objects that nobody has stored"
             );
         }
@@ -1133,8 +1110,8 @@ mod tests {
                 };
                 let expected = match (allowed, value, current) {
                     (false, _, _) => Outcome::ConditionFailed,
-                    (true, Some(_), None) => Outcome::Created,
-                    (true, Some(_), Some(_)) => Outcome::Replaced,
+                    (true, Some(_), None) => Outcome::Created { modified: None },
+                    (true, Some(_), Some(_)) => Outcome::Replaced { modified: None },
                     (true, None, None) => Outcome::NotFound,
                     (true, None, Some(_)) => Outcome::Deleted,
                 };
@@ -1142,7 +1119,8 @@ mod tests {
                     Some(value) => put(&path, vec![value], condition(&guard)),
                     None => delete(&path, condition(&guard)),
                 };
-                prop_assert_eq!(&run(&store, command), &expected);
+                let outcome = run(&store, command);
+                prop_assert_eq!(discriminant(&outcome), discriminant(&expected));
                 if allowed && expected != Outcome::NotFound {
                     let before = collections(&model);
                     match value {
@@ -1175,8 +1153,7 @@ mod tests {
                     .filter(|path| collection_of(path) == collection)
                     .map(|path| (path.clone(), expected_body(path), live.contains(path)))
                     .collect();
-                let (feed, last) = feed(&store, collection);
-                let actual: Vec<_> = feed
+                let actual: Vec<_> = feed(&store, collection)
                     .into_iter()
                     .map(|change| match change.state {
                         State::Object(_, body) => (change.path, body, false),
@@ -1186,15 +1163,6 @@ mod tests {
                     .collect();
                 prop_assert_eq!(&actual, &expected);
 
-                let listing = list(&store, collection);
-                prop_assert_eq!(listing.revision, last);
-                let mut existing: Vec<_> = expected
-                    .into_iter()
-                    .filter(|(_, body, is_collection)| body.is_some() || *is_collection)
-                    .map(|(path, ..)| path)
-                    .collect();
-                existing.sort();
-                prop_assert_eq!(listing.objects.into_values().collect::<Vec<_>>(), existing);
             }
             let transaction = store.database.begin_read().unwrap();
             let bodies = transaction.open_table(BODIES).unwrap();
@@ -1207,7 +1175,7 @@ mod tests {
         /// up with exactly the objects that there are, or is told to begin again.
         #[test]
         fn readers_never_miss_a_deletion(
-            steps in prop::collection::vec((0..12u8, 0..4usize, 0..3usize, 0..30u64), 1..80)
+            steps in prop::collection::vec((0..11u8, 0..4usize, 0..3usize, 0..30u64), 1..80)
         ) {
             const COLLECTION: &str = "/c/";
             // Two are in the way of each other, and one is only seen as its collection.
@@ -1266,19 +1234,20 @@ mod tests {
                         run(&store, Command::Expire { what, before });
                         prop_assert!(!store.has_expired(what, before).unwrap());
                     }
-                    8 => {
-                        // Begins from a listing.
-                        let listing = list(&store, COLLECTION);
-                        let progress = Progress { read: listing.revision, begun: 0 };
-                        readers[reader] = (listing.objects.into_values().collect(), progress);
-                    }
                     _ => {
                         read(&store, &mut readers[reader]);
                     }
                 }
             }
-            let objects: BTreeSet<String> =
-                list(&store, COLLECTION).objects.into_values().collect();
+            // What a reader has to end up with.
+            let objects: BTreeSet<String> = PATHS
+                .into_iter()
+                .filter(|path| store.get(path, |_| false).unwrap().is_some())
+                .map(|path| match path.strip_suffix("/x") {
+                    Some(above) => format!("{above}/"),
+                    None => path.to_owned(),
+                })
+                .collect();
             for reader in &mut readers {
                 let mut steps = 0;
                 while read(&store, reader) {

@@ -1,11 +1,11 @@
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::coding::{self, Coding, Invalid};
 use crate::condition::Version;
-use crate::store::to_millis;
+use crate::store::{from_millis, to_millis};
 
 /// Everything that is stored about an object apart from its body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +100,7 @@ impl Metadata {
     }
 
     pub fn modified(&self) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_millis(self.modified_millis)
+        from_millis(self.modified_millis)
     }
 
     /// Makes sure that a newer version of an object never seems older, not even if the server

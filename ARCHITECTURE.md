@@ -8,7 +8,7 @@ This file has the design and the reasons behind it. What stashdb does in detail 
 
 ## Decisions
 
-- **`GET /foo/` returns the change feed** by default. `GET /foo/?list` returns JSON.
+- **`GET /foo/` returns the change feed.** There are no listings. Up to version 3, `?list` returned one.
 - **A collection contains only its immediate children.** `/a/b` is in `/a/`, not in `/`.
 - **Paths work as in a file system.** A name is either an object or a collection, so `/a` and `/a/b`
   can't both be objects. Up to and including version 2.0.0, they could.
@@ -43,6 +43,8 @@ This file has the design and the reasons behind it. What stashdb does in detail 
   overwrite data the client meant to protect. So does `PUT` with `Content-Range`.
 - `ETag` is strong and the same for `PUT`, `GET` and `HEAD`. It covers the body and
   the stored headers. With another compression than the uploaded one, it has a suffix.
+- `Last-Modified` is the same for `PUT`, `POST`, `GET` and `HEAD`. The leader sets it, and it is never
+  earlier than that of the version before, so it is only final when the write is applied.
 - `If-Match` and `If-None-Match` are evaluated when the write is applied, so
   compare-and-swap is safe under concurrency. So is `If-Unmodified-Since`, which counts if there
   is no `If-Match`.
@@ -68,11 +70,9 @@ This file has the design and the reasons behind it. What stashdb does in detail 
   when the server stops, it answers like the end of the feed, and the client can retry.
 - `404` if the collection has neither children nor tombstones, also if there is an object `/foo`.
   The root `/` always exists.
-- `GET /foo/?list` returns `{"name": "/foo/name", "sub/": "/foo/sub/", ...}` without what has been
-  deleted, up to 1,000 at a time. Collections are included, because a reader that continues with the feed
-  would never hear of them otherwise. `rel=next` leads to the next page, and `rel=monitor` to the
-  changes since the first page, so a reader can start from a listing.
-- Feeds and listings are sent with `Cache-Control: no-store`.
+- A query parameter that isn't from a `next` link gets `400`, and so does any with `POST`. Ignoring it would
+  give the client something else than it asked for.
+- Feeds are sent with `Cache-Control: no-store`.
 - `PUT` and `DELETE` on a collection get `405`.
 - `POST /foo/` creates an object with a generated name and returns it as
   `rel=canonical` and in `Location`. The same `Idempotency-Key` gives the same object. Keys are part
@@ -138,7 +138,9 @@ This file has the design and the reasons behind it. What stashdb does in detail 
     the simulated clusters do without it.
 
 19. The paths of requests between nodes begin with a version. It changes when nodes would come to
-    different results from the same log, so that they refuse to work together instead.
+    different results from the same log, so that they refuse to work together instead. An answer that
+    only says more than before has to be readable for both, so that a cluster can be upgraded one node at
+    a time.
 
 Three nodes survive one failure. Two nodes survive none.
 

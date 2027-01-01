@@ -6,8 +6,10 @@ collections directly below it: `/a/b` and `/a/c/` are in `/a/`, but `/a/c/d` is 
 Collections are not created or deleted. They follow from the objects that are stored.
 
 - `GET` returns the changes, see [The change feed](change_feed.feature.md).
-- `GET` with `?list` returns an overview, see [Listing a collection](listing.feature.md).
 - `POST` adds an object, see [Adding objects to a collection](adding_objects.feature.md).
+
+There is no way to get all names at once. A client that only needs the paths, and not the objects, can read
+the changes with `HEAD`.
 
 ## Background:
 
@@ -68,18 +70,14 @@ them. See [The change feed](change_feed.feature.md).
 
 * Given the object `/a/b/c` contains `1`
 * And the object `/a/d` contains `2`
+* And I read the feed of `/a/` to the end
 * When I DELETE `/a/b/c`
-* And I GET `/a/?list`
-* Then the body is the JSON:
-  ```json
-  {"d": "/a/d"}
-  ```
-* When I DELETE `/a/d`
-* And I GET `/?list`
-* Then the body is the JSON:
-  ```json
-  {}
-  ```
+* And I follow the `next` link
+* Then the header `Tombstone` is `/a/b/`
+* When I read the feed of `/` to the end
+* And I DELETE `/a/d`
+* And I follow the `next` link
+* Then the header `Tombstone` is `/a/`
 
 ### Scenario: A collection that never had children
 
@@ -200,3 +198,46 @@ Delete the objects in it instead, one by one.
 | PUT "x" to "/a/" |
 | DELETE "/a/"     |
 | PATCH "/a/"      |
+
+## Rule: Unknown query parameters are refused
+
+The only ones are those in the `next` link of a feed, and clients don't make them up. Anything else gets
+`400`. If it was ignored, a typo like `?lastrevision=7` would begin the feed again without a warning. `POST`
+takes no parameters at all.
+
+For objects, the query string is ignored, see [Reading objects](../2_objects/reading.feature.md).
+
+### Scenario Outline: Parameters that don't exist
+
+* Given the object `/c/a` contains `1`
+* When I \<request\>
+* Then the status is 400
+* And the body contains `Unknown parameter: <name>`
+
+#### Examples:
+
+| request                                | name         |
+|----------------------------------------|--------------|
+| GET "/c/?unknown=1"                    | unknown      |
+| GET "/c/?lastrevision=7"               | lastrevision |
+| GET "/c/?lastRevision=1&unknown"       | unknown      |
+| GET "/c/?list"                         | list         |
+| POST "2" to "/c/?unknown=1"            | unknown      |
+| POST "2" to "/c/?lastRevision=1"       | lastRevision |
+
+### Scenario: HEAD refuses them too
+
+* When I HEAD `/?unknown=1`
+* Then the status is 400
+
+### Scenario: A refused POST stores nothing
+
+* When I POST `1` to `/c/?unknown=1`
+* Then the status is 400
+* When I GET `/c/`
+* Then the status is 404
+
+### Scenario: An empty query is no parameter
+
+* Given the object `/a` contains `1`
+* Then GET `/?` returns `1`

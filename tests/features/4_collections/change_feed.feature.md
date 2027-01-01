@@ -189,7 +189,8 @@ Revisions survive a restart. A client can stay away and carry on from its next l
 
 ## Rule: Details of the requests
 
-Feeds are never cached, because an old answer could hide a change.
+Feeds are never cached, because an old answer could hide a change. [Unknown parameters are
+refused](contents.feature.md#rule-unknown-query-parameters-are-refused).
 
 ### Scenario: Feeds are not cached
 
@@ -208,8 +209,3 @@ Feeds are never cached, because an old answer could hide a change.
 | x     |
 | -1    |
 |       |
-
-### Scenario: Unknown parameters are ignored
-
-* Given the object `/a` contains `1`
-* Then GET `/?unknown=1` returns `1`

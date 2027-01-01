@@ -19,8 +19,8 @@ made safe with [conditions](../3_conditional_requests/conditional_writes.feature
 
 ## Rule: The same key creates one object
 
-A repeated request gets the same answer as the first one: `201`, with the same path and `ETag`. This
-is also the case if the object has been changed or deleted since.
+A repeated request gets the same answer as the first one: `201`, with the same path, `ETag` and
+`Last-Modified`. This is also the case if the object has been changed or deleted since.
 
 Keys are on disk before the first answer is sent. In a cluster, all servers know them.
 
@@ -33,6 +33,8 @@ Keys are on disk before the first answer is sent. In a cluster, all servers know
 * Then the status is 201
 * When I remember the header `Location`
 * And I remember the ETag
+* And I remember the header `Last-Modified`
+* And 2 seconds pass
 * And the server is killed and started again
 * And I POST `hello` to `/a/` with headers:
   | Header          | Value |
@@ -41,6 +43,7 @@ Keys are on disk before the first answer is sent. In a cluster, all servers know
 * Then the status is 201
 * And the header `Location` is the one I remember
 * And the ETag is the one I remember
+* And the header `Last-Modified` is the one I remember
 * And the `canonical` link is an object in `/a/`
 * When I GET `/a/`
 * And I follow the `next` link

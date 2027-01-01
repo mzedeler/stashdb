@@ -60,6 +60,18 @@ the others therefore doesn't return old data, but an error. See
 Revisions, ETags and dates are part of what the servers agree on. A reader can follow a `next`
 link on another server than the one it got it from, and misses nothing.
 
+### Scenario: The date of a write
+
+The server that leads decides about it, and the others pass it on.
+
+* When I use a server that doesn't lead
+* And I PUT `hello` to `/a`
+* And I remember the header `Last-Modified`
+* And 2 seconds pass
+* And I use the leader
+* And I GET `/a`
+* Then the header `Last-Modified` is the one I remember
+
 ### Scenario: Comparing the servers
 
 * Given 5 objects in `/c/`

@@ -735,6 +735,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
+    /// Waits for the thread of a log that was closed, which has the file open a little longer.
+    async fn log_is_free(directory: &TempDir) {
+        let file = std::fs::File::open(directory.path().join("log.redb")).unwrap();
+        while file.try_lock().is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     #[tokio::test]
     async fn large_bodies_dont_pile_up_in_the_log() {
         let limit = Size {
@@ -750,7 +758,7 @@ mod tests {
             let outcome = node.submit(put("/a", vec![round; 256 * 1024])).await;
             assert!(matches!(
                 outcome.unwrap(),
-                Outcome::Created | Outcome::Replaced
+                Outcome::Created { .. } | Outcome::Replaced { .. }
             ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -759,6 +767,7 @@ mod tests {
         let contents = Log::open(directory.path()).unwrap().contents().unwrap();
         let purged = contents.purged.expect("nothing was removed").index;
         assert!(contents.last.unwrap().index - purged < 12, "{contents:?}");
+        log_is_free(&directory).await;
 
         // Everything is still there after the entries are gone.
         let store = open(&directory);
@@ -766,10 +775,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body(&store, "/a"), Some(vec![39; 256 * 1024]));
-        assert_eq!(
-            node.submit(put("/a", vec![1])).await.unwrap(),
-            Outcome::Replaced
-        );
+        let outcome = node.submit(put("/a", vec![1])).await.unwrap();
+        assert!(matches!(outcome, Outcome::Replaced { .. }));
     }
 
     #[tokio::test]
@@ -833,7 +840,7 @@ mod tests {
             .unwrap();
         assert_eq!(body(&store, "/a"), Some(vec![1]));
         let outcome = node.submit(put("/a", vec![2])).await.unwrap();
-        assert_eq!(outcome, Outcome::Replaced);
+        assert!(matches!(outcome, Outcome::Replaced { .. }));
         stop(node).await;
 
         // A log that has nothing to do with the store is still refused.

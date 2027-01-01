@@ -139,6 +139,25 @@ clock takes over. See [`newer_versions_never_seem_older`](../../../src/store.rs)
   | If-Unmodified-Since | {Last-Modified} |
 * Then the status is 204
 
+### Scenario: Changing an object again without reading it
+
+The date comes from the answer to the first `PUT`.
+
+* When I PUT `old` to `/a`
+* And I remember the header `Last-Modified`
+* And I PUT `new` to `/a` with headers:
+  | Header              | Value           |
+  |---------------------|-----------------|
+  | If-Unmodified-Since | {Last-Modified} |
+* Then the status is 204
+* When 2 seconds pass
+* And the object `/a` contains `theirs`
+* And I PUT `newer` to `/a` with headers:
+  | Header              | Value           |
+  |---------------------|-----------------|
+  | If-Unmodified-Since | {Last-Modified} |
+* Then the status is 412
+
 ### Scenario: Somebody has changed the object
 
 * Given the object `/a` contains `mine`

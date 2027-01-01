@@ -36,7 +36,6 @@ chapters in order, or pick what you need.
 - [The change feed](4_collections/change_feed.feature.md): copying a collection and following it
 - [Deletions](4_collections/deletions.feature.md): tombstones
 - [Long polling](4_collections/long_polling.feature.md): waiting for the next change
-- [Listing a collection](4_collections/listing.feature.md): an overview as JSON
 - [Adding objects to a collection](4_collections/adding_objects.feature.md): `POST`
 - [Repeating a POST](4_collections/repeating_a_post.feature.md): `Idempotency-Key`
 

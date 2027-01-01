@@ -1,6 +1,6 @@
 [package]
 name = "stashdb"
-version = "3.0.1"
+version = "4.0.0"
 license = "MIT"
 edition = "2024"
 rust-version = "1.90"
