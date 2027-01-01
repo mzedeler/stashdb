@@ -6,6 +6,7 @@
 
 mod authority;
 mod cluster;
+mod command;
 mod connection;
 mod markdown;
 mod parser;

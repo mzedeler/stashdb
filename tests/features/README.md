@@ -59,12 +59,20 @@ chapters in order, or pick what you need.
   should do
 - [Losing most servers](6_clusters/losing_most_servers.feature.md): how to continue with the rest
 
+## 7. The command line client
+
+- [Reading and writing with stash](7_command_line/reading_and_writing.feature.md): `stash get`,
+  `put`, `post` and `delete`
+- [Running a command for each change](7_command_line/following_changes.feature.md): `stash each`
+- [Printing one change at a time](7_command_line/one_change_at_a_time.feature.md): `stash next`
+
 ## For developers
 
 | What                                          | Where                         |
 |-----------------------------------------------|-------------------------------|
 | The meaning of each step in the scenarios     | `tests/cucumber/steps.rs`     |
 | Clusters, and what can happen to them         | `tests/cucumber/cluster.rs`   |
+| The `stash` command in the scenarios           | `tests/cucumber/command.rs`   |
 | Certificates for the scenarios                | `tests/cucumber/authority.rs` |
 | The state of a scenario, and its HTTP client  | `tests/cucumber/world.rs`     |
 | Details that are hard to see from the outside | the tests in each `src` file  |

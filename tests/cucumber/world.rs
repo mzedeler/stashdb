@@ -1,7 +1,7 @@
 //! The state of one scenario, and the HTTP client it uses.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use tokio::task::JoinHandle;
 
 use crate::cluster::Cluster;
+use crate::command::Running;
 use crate::connection::Upload;
 use crate::server::{Exit, Server};
 
@@ -65,6 +66,10 @@ pub struct World {
     pub stopping: Option<JoinHandle<Exit>>,
     pub failure: Option<Exit>,
     pub exit: Option<Exit>,
+    /// A command that runs in the background.
+    pub command: Option<Running>,
+    /// The address of a server that breaks off its answers.
+    pub broken_server: Option<String>,
     reply: Option<Reply>,
     /// The latest target seen for each `rel`, so that a reader can carry on from its
     /// "next" link after other requests have been made.
@@ -104,6 +109,8 @@ impl World {
             stopping: None,
             failure: None,
             exit: None,
+            command: None,
+            broken_server: None,
             reply: None,
             links: HashMap::new(),
             etag: None,
@@ -121,6 +128,11 @@ impl World {
 
     pub fn data_dir(&self) -> PathBuf {
         self.directory.path().join("data")
+    }
+
+    /// Where commands run, and keep their files.
+    pub fn directory(&self) -> &Path {
+        self.directory.path()
     }
 
     pub async fn try_start(&mut self, options: Vec<String>) {
@@ -157,6 +169,14 @@ impl World {
     /// Starts the server again with the same data and options.
     pub async fn start_again(&mut self) {
         self.start(self.options.clone()).await;
+    }
+
+    /// Starts the server again where clients have known it.
+    pub async fn start_again_at(&mut self, url: &str) {
+        let address = url.strip_prefix("http://").unwrap().to_owned();
+        let mut options = self.options.clone();
+        options.extend(["--listen".to_owned(), address]);
+        self.start(options).await;
     }
 
     /// How the server ended, or why it didn't start.

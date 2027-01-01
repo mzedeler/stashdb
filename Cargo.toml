@@ -6,6 +6,7 @@ edition = "2024"
 rust-version = "1.90"
 description = "An HTTP data store: PUT something to a path and GET exactly the same thing back"
 publish = false
+default-run = "stashdb"
 
 [dependencies]
 openraft = { version = "=0.10.2", default-features = false, features = ["serde", "tokio-rt", "type-alias"] }
@@ -36,6 +37,7 @@ base64 = "0.23.1"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tower-service = "0.3.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 
 [dev-dependencies]
 cucumber = "0.23.0"

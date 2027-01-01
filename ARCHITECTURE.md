@@ -84,6 +84,20 @@ This file has the design and the reasons behind it. What stashdb does in detail 
   cluster traffic get their own port.
 - WebDAV `LOCK`/`UNLOCK`, which stashdb3 listed as todos but never implemented.
 
+## The command line client
+
+`stash` is a second program in this package, in `src/bin/stash/main.rs`. It only uses HTTP.
+
+- **`get` doesn't remember anything.** Otherwise it would print something else each time, and two scripts
+  would take changes away from each other. Only `next` and `each` have a position, and share it.
+- **`each` runs a command instead of printing.** In a pipe, `stash` couldn't tell whether the next
+  program has succeeded, so a change could be lost.
+- **The position is the `next` link**, as the server sent it. It is saved after the command, so a change can
+  be handled twice, but is never left out.
+- **`put` and `post` don't stand in for each other.** The wrong kind of URL is an error.
+- Bodies are uploaded without `Content-Encoding`. The server compresses them, and would return gzip to
+  clients that don't send `Accept-Encoding` if they came as gzip.
+
 ## Stack
 
 | Need | Choice |

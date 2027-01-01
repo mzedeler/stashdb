@@ -10,6 +10,9 @@ curl -i -X PUT http://127.0.0.1:3000/notes/1 -H 'Content-Type: text/plain' -d 'B
 curl -i http://127.0.0.1:3000/notes/1
 ```
 
+[`stash`](tests/features/7_command_line/reading_and_writing.feature.md) is a command line client, for when
+`curl` is too much trouble.
+
 - **[Documentation](tests/features/README.md)**: what stashdb does, and how to use it. Start
   here, also if you are going to change the code.
 - [DOCUMENTING.md](DOCUMENTING.md): how the documentation is written and kept correct.

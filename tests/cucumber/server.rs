@@ -35,9 +35,15 @@ impl Server {
         options: &[String],
         environment: &[(String, String)],
     ) -> Result<Self, Exit> {
+        // Any free port, unless the scenario needs a certain one.
+        let listen: &[&str] = match options.iter().any(|option| option == "--listen") {
+            true => &[],
+            false => &["--listen", "127.0.0.1:0"],
+        };
         let mut process = Command::new(env!("CARGO_BIN_EXE_stashdb"))
-            .args(["--listen", "127.0.0.1:0", "--data-dir"])
+            .arg("--data-dir")
             .arg(data_dir)
+            .args(listen)
             .args(options)
             .envs(environment.iter().cloned())
             .stdin(Stdio::null())

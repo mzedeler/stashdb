@@ -12,6 +12,8 @@ curl -i http://127.0.0.1:3000/notes/1
 curl -i http://127.0.0.1:3000/notes/
 ```
 
+There is also [a client](../7_command_line/reading_and_writing.feature.md) that is easier to use than `curl`.
+
 There are two kinds of paths:
 
 - `/notes/1` doesn't end in a slash, so it is an **object**: something that you store.
