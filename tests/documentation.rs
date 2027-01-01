@@ -114,6 +114,7 @@ fn documents() -> Vec<PathBuf> {
         "DOCUMENTING.md",
         "CLAUDE.md",
         "ARCHITECTURE.md",
+        "benches/README.md",
     ];
     documents
         .map(|name| root().join(name))

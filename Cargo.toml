@@ -38,6 +38,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 tower-service = "0.3.3"
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 cucumber = "0.23.0"
 futures-util = "0.3.34"
 http-body = "1.1.0"
@@ -60,3 +61,17 @@ unsafe_code = "forbid"
 name = "cucumber"
 path = "tests/cucumber/main.rs"
 harness = false # cucumber prints its own report
+
+[[bench]]
+name = "operations"
+path = "benches/operations/main.rs"
+harness = false # Criterion has its own
+
+# Otherwise "cargo bench" would pass Criterion's options to the unit tests, which don't know them.
+[lib]
+bench = false
+
+[[bin]]
+name = "stashdb"
+path = "src/main.rs"
+bench = false
