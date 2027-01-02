@@ -681,6 +681,7 @@ mod tests {
 
     use super::*;
     use crate::condition::Condition;
+    use crate::disk;
     use crate::object::{Metadata, StoredHeaders};
     use crate::snapshot::Snapshot;
 
@@ -728,17 +729,21 @@ mod tests {
         Arc::new(Store::open(directory.path()).unwrap())
     }
 
-    async fn stop(node: Node) {
+    /// Waits until the databases can be opened again.
+    async fn stop(node: Node, directory: &TempDir) {
         node.stop().await;
         drop(node);
-        // The last handles to the databases are closed by tasks that are ending.
+        // The last handles to the store are closed by tasks that are ending.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        log_is_free(directory).await;
     }
 
     /// Waits for the thread of a log that was closed, which has the file open a little longer.
     async fn log_is_free(directory: &TempDir) {
-        let file = std::fs::File::open(directory.path().join("log.redb")).unwrap();
-        while file.try_lock().is_err() {
+        let file = directory.path().join("log.redb");
+        let start = Instant::now();
+        while let Err(error) = disk::open(&file, disk::Kind::Log, 0) {
+            assert!(start.elapsed() < Duration::from_secs(20), "{error:#}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
@@ -762,7 +767,7 @@ mod tests {
             ));
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        stop(node).await;
+        stop(node, &directory).await;
         drop(store);
         let contents = Log::open(directory.path()).unwrap().contents().unwrap();
         let purged = contents.purged.expect("nothing was removed").index;
@@ -787,7 +792,7 @@ mod tests {
             .await
             .unwrap();
         node.submit(put("/a", vec![1])).await.unwrap();
-        stop(node).await;
+        stop(node, &directory).await;
         drop(store);
         std::fs::remove_file(directory.path().join("stashdb.redb")).unwrap();
 
@@ -806,7 +811,7 @@ mod tests {
             .await
             .unwrap();
         node.submit(put("/a", vec![1])).await.unwrap();
-        stop(node).await;
+        stop(node, &directory).await;
         std::fs::remove_file(directory.path().join("log.redb")).unwrap();
 
         let error = Node::start(directory.path(), store, None)
@@ -825,7 +830,7 @@ mod tests {
             .await
             .unwrap();
         node.submit(put("/a", vec![1])).await.unwrap();
-        stop(node).await;
+        stop(node, &directory).await;
         let log = Log::open(directory.path()).unwrap();
         let applied = State::new(Arc::clone(&store))
             .read_position()
@@ -833,7 +838,7 @@ mod tests {
             .applied;
         log.begin_alone(1, Member::default(), applied).unwrap();
         drop(log);
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        log_is_free(&directory).await;
 
         let node = Node::start(directory.path(), Arc::clone(&store), None)
             .await
@@ -841,7 +846,7 @@ mod tests {
         assert_eq!(body(&store, "/a"), Some(vec![1]));
         let outcome = node.submit(put("/a", vec![2])).await.unwrap();
         assert!(matches!(outcome, Outcome::Replaced { .. }));
-        stop(node).await;
+        stop(node, &directory).await;
 
         // A log that has nothing to do with the store is still refused.
         let log = Log::open(directory.path()).unwrap();
