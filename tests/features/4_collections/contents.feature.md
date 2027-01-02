@@ -201,9 +201,9 @@ Delete the objects in it instead, one by one.
 
 ## Rule: Unknown query parameters are refused
 
-The only ones are those in the `next` link of a feed, and clients don't make them up. Anything else gets
-`400`. If it was ignored, a typo like `?lastrevision=7` would begin the feed again without a warning. `POST`
-takes no parameters at all.
+Clients may use [`streams`](streams.feature.md). The others are those in the links of a feed, and clients
+don't make them up. Anything else gets `400`. If it was ignored, a typo like `?lastrevision=7` would begin the
+feed again without a warning. `POST` takes no parameters at all.
 
 For objects, the query string is ignored, see [Reading objects](../2_objects/reading.feature.md).
 

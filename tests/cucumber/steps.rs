@@ -14,7 +14,7 @@ use stashdb::coding::Coding;
 use tokio::time::{sleep, timeout};
 
 use crate::connection::{self, Framing, Upload};
-use crate::world::{Headers, World};
+use crate::world::{Headers, Reply, World};
 
 /// Long enough to notice a long-poll that returns when it shouldn't.
 const STILL_WAITING: Duration = Duration::from_millis(300);
@@ -774,15 +774,38 @@ async fn objects_intact(world: &mut World, count: usize, collection: String) {
 /// Reads a feed as pairs of path and body, which is empty for collections. Tombstones are not
 /// expected.
 async fn feed(world: &mut World, collection: &str) -> Vec<(String, String)> {
-    world
-        .read_feed(collection)
-        .await
+    objects(&world.read_feed(collection).await)
+}
+
+fn objects(changes: &[Reply]) -> Vec<(String, String)> {
+    changes
         .iter()
         .map(|reply| {
             assert_eq!(reply.header("Tombstone"), None, "unexpected tombstone");
             (reply.link("canonical").unwrap(), reply.text())
         })
         .collect()
+}
+
+#[when("I read all streams to the end")]
+async fn read_streams(world: &mut World) {
+    world.streamed = world.read_streams().await;
+}
+
+#[then("together, they had:")]
+async fn streams_had(world: &mut World, step: &Step) {
+    let expected: Vec<_> = rows(step)
+        .iter()
+        .map(|row| (row[0].clone(), row[1].clone()))
+        .collect();
+    assert_eq!(objects(&world.streamed), expected);
+}
+
+#[then(
+    regex = r#"^together, they had all (\d+) objects in "([^"]*)" in the order they were written$"#
+)]
+async fn streams_had_all(world: &mut World, count: usize, collection: String) {
+    assert_eq!(objects(&world.streamed), numbered(&collection, count));
 }
 
 #[then(regex = r#"^the feed of "([^"]*)" is:$"#)]
@@ -801,8 +824,11 @@ async fn feed_is_empty(world: &mut World, collection: String) {
 
 #[then(regex = r#"^the feed of "([^"]*)" lists all (\d+) objects in the order they were written$"#)]
 async fn feed_in_order(world: &mut World, collection: String, count: usize) {
-    let expected: Vec<_> = (1..=count)
-        .map(|number| (format!("{collection}{number}"), format!("body {number}")))
-        .collect();
-    assert_eq!(feed(world, &collection).await, expected);
+    assert_eq!(feed(world, &collection).await, numbered(&collection, count));
+}
+
+/// What the step that stores many objects has stored.
+fn numbered(collection: &str, count: usize) -> Vec<(String, String)> {
+    let object = |number| (format!("{collection}{number}"), format!("body {number}"));
+    (1..=count).map(object).collect()
 }

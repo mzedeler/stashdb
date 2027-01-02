@@ -65,6 +65,9 @@ This file has the design and the reasons behind it. What stashdb does in detail 
 - What has been deleted appears as `204` with a `Tombstone` header.
 - Tombstones are removed after 30 days, or `--keep-tombstones`. A reader that may have missed one
   gets `410`, with a link with `rel=first`.
+- `GET /foo/?streams=N` returns links to N streams, which share the feed up to `Max-Revision`. A stream gets the
+  revisions that `Stream::contains` in `src/store.rs` deals out to it. Nothing is stored about streams: the links
+  have all there is to know, so that any server can answer them.
 - At the end of the feed: `204`, with a `next` link that can be retried.
 - `Long-Poll: true` holds the request open until there is a change. After 50 seconds, or
   when the server stops, it answers like the end of the feed, and the client can retry.

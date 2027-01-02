@@ -30,7 +30,7 @@ use crate::digest::{Expected, Problem, Wanted};
 use crate::object::{Metadata, StoredHeaders};
 use crate::raft::{self, Node};
 use crate::store::{
-    Change, Command, Expiring, Next, Outcome, Progress, State as Found, Store, from_millis,
+    Change, Command, Expiring, Next, Outcome, Progress, State as Found, Store, Stream, from_millis,
     to_millis,
 };
 use crate::target::{Target, collections_above, to_url};
@@ -42,6 +42,9 @@ const LONGEST_IDEMPOTENCY_KEY: usize = 255;
 const TOMBSTONE: HeaderName = HeaderName::from_static("tombstone");
 /// Tells caches that the answer depends on what the client accepts.
 const VARIES: HeaderValue = HeaderValue::from_static("Accept-Encoding");
+const MAX_REVISION: HeaderName = HeaderName::from_static("max-revision");
+/// The links to more of them would make the answer long.
+const MOST_STREAMS: u64 = 64;
 const LONG_POLL: HeaderName = HeaderName::from_static("long-poll");
 
 /// How many collections an object can be in. All of them can come into being with it, so one request
@@ -232,7 +235,12 @@ async fn handle(State(app): State<Arc<App>>, request: Request) -> Result<Respons
             _ => Ok(method_not_allowed("GET, HEAD, PUT, DELETE")),
         },
         Target::Collection(path) => match *request.method() {
-            Method::GET | Method::HEAD => app.feed(path, progress(&request)?, request).await,
+            Method::GET | Method::HEAD => match Reading::of(&request)? {
+                Reading::Changes(progress, stream) => {
+                    app.feed(path, progress, stream, request).await
+                }
+                Reading::Streams(count) => app.streams(path, count).await,
+            },
             Method::POST => {
                 if let Some((name, _)) = parameters(&request).next() {
                     return Err(unknown_parameter(name));
@@ -269,23 +277,46 @@ fn unknown_parameter(name: &str) -> Error {
     )
 }
 
-/// How far the reader of a feed has come.
-fn progress(request: &Request) -> Result<Progress, Error> {
-    let mut progress = Progress::default();
-    for (name, value) in parameters(request) {
-        let number = match name {
-            "lastRevision" => &mut progress.read,
-            "begun" => &mut progress.begun,
-            _ => return Err(unknown_parameter(name)),
+/// What the reader of a feed asks for.
+enum Reading {
+    /// The next change, in a stream or in the whole feed.
+    Changes(Progress, Option<Stream>),
+    /// Links to so many streams.
+    Streams(u64),
+}
+
+impl Reading {
+    fn of(request: &Request) -> Result<Self, Error> {
+        let refused = |reason| Error::Refused(StatusCode::BAD_REQUEST, reason);
+        let (mut read, mut begun, mut streams, mut stream) = (None, None, None, None);
+        for (name, value) in parameters(request) {
+            let number = match name {
+                "lastRevision" => &mut read,
+                "begun" => &mut begun,
+                "streams" => &mut streams,
+                "stream" => &mut stream,
+                _ => return Err(unknown_parameter(name)),
+            };
+            let value = value.parse::<u64>();
+            *number = Some(value.map_err(|_| refused(format!("{name} must be a number")))?);
+        }
+        if streams.is_some_and(|count| !(1..=MOST_STREAMS).contains(&count)) {
+            return Err(refused(format!("streams must be 1 to {MOST_STREAMS}")));
+        }
+        let progress = Progress {
+            read: read.unwrap_or_default(),
+            begun: begun.unwrap_or_default(),
         };
-        *number = value.parse().map_err(|_| {
-            Error::Refused(
-                StatusCode::BAD_REQUEST,
-                "lastRevision and begun must be numbers".to_owned(),
-            )
-        })?;
+        match (streams, stream, read, begun) {
+            (None, None, _, _) => Ok(Self::Changes(progress, None)),
+            (Some(count), None, None, None) => Ok(Self::Streams(count)),
+            // Without `begun`, nobody knows where the stream ends.
+            (Some(count), Some(number), _, Some(_)) if number < count => {
+                Ok(Self::Changes(progress, Some(Stream { number, count })))
+            }
+            _ => Err(refused("These parameters don't fit together".to_owned())),
+        }
     }
-    Ok(progress)
 }
 
 impl App {
@@ -444,10 +475,44 @@ impl App {
         Ok(status(&outcome)?.into_response())
     }
 
+    /// Returns links to the streams that a feed can be read in, and to what comes after them.
+    async fn streams(&self, collection: String, count: u64) -> Result<Response, Error> {
+        self.node.catch_up().await.map_err(consensus)?;
+        let store = Arc::clone(&self.store);
+        let url = to_url(&collection);
+        let last = spawn_blocking(move || store.last_revision(&collection)).await??;
+        let Some(last) = last else {
+            return Err(Error::refused(StatusCode::NOT_FOUND));
+        };
+        let begin = Progress {
+            read: 0,
+            begun: last,
+        };
+        // In one header, because some clients only accept a hundred.
+        let mut links: Vec<_> = (0..count)
+            .map(|number| {
+                let target = next_url(&url, begin, Some(Stream { number, count }));
+                format!("<{target}>; rel=first; title=\"stream {number}\"")
+            })
+            .collect();
+        let rest = Progress {
+            read: last,
+            begun: 0,
+        };
+        links.push(format!("<{}>; rel=next", next_url(&url, rest, None)));
+        let mut response = StatusCode::OK.into_response();
+        let headers = response.headers_mut();
+        headers.insert(MAX_REVISION, last.into());
+        headers.insert(LINK, links.join(", ").parse()?);
+        not_cached(&mut response);
+        Ok(response)
+    }
+
     async fn feed(
         &self,
         collection: String,
         progress: Progress,
+        stream: Option<Stream>,
         request: Request,
     ) -> Result<Response, Error> {
         let wishes = Wishes::of(&request);
@@ -457,20 +522,24 @@ impl App {
             .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"true"));
         let wait = if wait { LONGEST_WAIT } else { Duration::ZERO };
 
-        let next = self
-            .wait_for_change(&collection, progress, wishes.need_body(), wait)
-            .await?;
         let url = to_url(&collection);
-        let link_to = |progress: Progress| {
-            let begun = match progress.begun_ahead() {
-                Some(begun) => format!("&begun={begun}"),
-                None => String::new(),
-            };
-            link(
-                &format!("{url}?lastRevision={}{begun}", progress.read),
-                "next",
-            )
+        let with_body = wishes.need_body();
+        let next = match stream {
+            None => {
+                self.wait_for_change(&collection, progress, with_body, wait)
+                    .await?
+            }
+            // Nothing is ever added to a stream, so there is nothing to wait for.
+            Some(stream) => {
+                self.node.catch_up().await.map_err(consensus)?;
+                let store = Arc::clone(&self.store);
+                spawn_blocking(move || {
+                    store.next_in_stream(&collection, progress, stream, with_body)
+                })
+                .await??
+            }
         };
+        let link_to = |progress| link(&next_url(&url, progress, stream), "next");
 
         let mut response = match next {
             Next::NotFound => return Err(Error::refused(StatusCode::NOT_FOUND)),
@@ -486,7 +555,9 @@ impl App {
             }
             Next::End(progress) => {
                 let mut response = StatusCode::NO_CONTENT.into_response();
-                response.headers_mut().insert(LINK, link_to(progress)?);
+                if stream.is_none() {
+                    response.headers_mut().insert(LINK, link_to(progress)?);
+                }
                 response
             }
             Next::Change(Change { path, state }, progress) => {
@@ -695,6 +766,20 @@ impl Pieces {
             Ok(Some((piece, (!is_last).then_some(pieces))))
         });
         Body::from_stream(stream::once(async { Ok(first) }).chain(rest))
+    }
+}
+
+/// Where a reader that has come so far gets the next change.
+fn next_url(collection: &str, progress: Progress, stream: Option<Stream>) -> String {
+    let Progress { read, begun } = progress;
+    if let Some(Stream { number, count }) = stream {
+        return format!(
+            "{collection}?lastRevision={read}&begun={begun}&streams={count}&stream={number}"
+        );
+    }
+    match progress.begun_ahead() {
+        Some(begun) => format!("{collection}?lastRevision={read}&begun={begun}"),
+        None => format!("{collection}?lastRevision={read}"),
     }
 }
 

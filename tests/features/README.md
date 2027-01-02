@@ -34,6 +34,7 @@ chapters in order, or pick what you need.
 
 - [What a collection contains](4_collections/contents.feature.md)
 - [The change feed](4_collections/change_feed.feature.md): copying a collection and following it
+- [Reading a feed in streams](4_collections/streams.feature.md): copying a large collection faster
 - [Deletions](4_collections/deletions.feature.md): tombstones
 - [Long polling](4_collections/long_polling.feature.md): waiting for the next change
 - [Adding objects to a collection](4_collections/adding_objects.feature.md): `POST`

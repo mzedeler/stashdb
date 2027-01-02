@@ -10,6 +10,7 @@ mod servers;
 mod server;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use criterion::{
 };
 use reqwest::{Method, StatusCode};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -407,6 +409,55 @@ async fn traverse(servers: &Servers, method: Method, collection: &str, objects: 
     next(&finish(request, StatusCode::NO_CONTENT).await)
 }
 
+/// Reads a feed in streams, and puts the objects in the order of their revisions. Returns their
+/// number.
+async fn read_streams(servers: &Arc<Servers>, collection: &str, count: usize) -> usize {
+    let request = servers.request(Method::GET, &format!("{collection}?streams={count}"));
+    let response = finish(request, StatusCode::OK).await;
+    let links = response.headers()["Link"].to_str().unwrap().split(", ");
+    let links = links.filter(|link| link.contains("rel=first"));
+    let mut streams: Vec<_> = links
+        .map(|link| {
+            let (url, _) = link.split_once('>').unwrap();
+            let mut url = url.trim_start_matches('<').to_owned();
+            // How many objects of a stream can wait for those of the others.
+            let (sender, receiver) = mpsc::channel(16);
+            let servers = Arc::clone(servers);
+            tokio::spawn(async move {
+                loop {
+                    let response = servers.request(Method::GET, &url).send().await.unwrap();
+                    if response.status() == StatusCode::NO_CONTENT {
+                        return;
+                    }
+                    assert_eq!(response.status(), StatusCode::OK);
+                    url = next(&response);
+                    let revision = response.headers()["Revision"].to_str().unwrap();
+                    let revision: u64 = revision.parse().unwrap();
+                    let body = response.bytes().await.unwrap();
+                    sender.send((revision, body)).await.unwrap();
+                }
+            });
+            receiver
+        })
+        .collect();
+    // The next object of each stream, by revision.
+    let mut offers = BTreeMap::new();
+    let mut taken: Vec<_> = (0..streams.len()).collect();
+    let mut objects = 0;
+    loop {
+        for number in taken.drain(..) {
+            if let Some((revision, body)) = streams[number].recv().await {
+                offers.insert(revision, (number, body));
+            }
+        }
+        let Some((_, (number, _))) = offers.pop_first() else {
+            return objects;
+        };
+        objects += 1;
+        taken.push(number);
+    }
+}
+
 fn feed(criterion: &mut Criterion) {
     let count = std::env::var("STASHDB_BENCH_OBJECTS");
     let count = count.map_or(10_000, |count| count.parse().expect("not a number"));
@@ -447,6 +498,23 @@ fn feed(criterion: &mut Criterion) {
             );
         }
     }
+
+    let variant = format!("all-{count}-in-16-streams");
+    Benchmark::new("feed", &variant)
+        .throughput(Throughput::Elements(count as u64))
+        .samples(10)
+        .measure(
+            criterion,
+            async |servers| {
+                servers.fill("/c/", count, SMALL).await;
+            },
+            async |servers, (), times| {
+                repeat(times, async |_| {
+                    assert_eq!(read_streams(servers, "/c/", CLIENTS).await, count);
+                })
+                .await
+            },
+        );
 
     // Each round continues where the one before has ended.
     let begin = async |servers: &Arc<Servers>| {

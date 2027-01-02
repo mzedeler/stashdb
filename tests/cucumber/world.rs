@@ -1,6 +1,6 @@
 //! The state of one scenario, and the HTTP client it uses.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ impl Reply {
             .map(|value| value.to_str().expect("header isn't plain text"))
     }
 
-    /// The target of the `Link` header with the given `rel`.
+    /// The target of the `Link` header with the given `rel` or title.
     pub fn link(&self, rel: &str) -> Option<String> {
         self.headers
             .get_all("link")
@@ -40,7 +40,11 @@ impl Reply {
                 let (target, parameters) = link.trim().strip_prefix('<')?.split_once('>')?;
                 parameters
                     .split(';')
-                    .filter_map(|parameter| parameter.trim().strip_prefix("rel="))
+                    .filter_map(|parameter| {
+                        let parameter = parameter.trim();
+                        let value = parameter.strip_prefix("rel=");
+                        value.or_else(|| parameter.strip_prefix("title="))
+                    })
                     .any(|value| value.trim_matches('"') == rel)
                     .then(|| target.to_owned())
             })
@@ -85,6 +89,8 @@ pub struct World {
     /// Paths and bodies of writes that the server has confirmed.
     pub acknowledged: Vec<(String, String)>,
     pub readers: Vec<JoinHandle<Reply>>,
+    /// What the streams of a feed have returned, in the order of the feed.
+    pub streamed: Vec<Reply>,
 }
 
 impl World {
@@ -116,6 +122,7 @@ impl World {
             replies: Vec::new(),
             acknowledged: Vec::new(),
             readers: Vec::new(),
+            streamed: Vec::new(),
         }
     }
 
@@ -220,7 +227,7 @@ impl World {
     }
 
     pub fn receive(&mut self, reply: Reply) {
-        for rel in ["first", "next", "canonical"] {
+        for rel in ["first", "next", "canonical", "stream 0"] {
             if let Some(target) = reply.link(rel) {
                 self.links.insert(rel.to_owned(), target);
             }
@@ -250,6 +257,43 @@ impl World {
             .get(rel)
             .unwrap_or_else(|| panic!("no response has had a \"{rel}\" link"))
             .clone()
+    }
+
+    /// Follows the links to all streams in the last reply, one request for each in turn. Returns the
+    /// changes in the order of their revisions, and leaves the link to what comes after them.
+    pub async fn read_streams(&mut self) -> Vec<Reply> {
+        let answer = self.reply().clone();
+        let mut streams: Vec<_> = (0..)
+            .map_while(|number| answer.link(&format!("stream {number}")))
+            .collect();
+        assert!(!streams.is_empty(), "no links to streams");
+        let mut changes = BTreeMap::new();
+        while !streams.is_empty() {
+            let mut following = Vec::new();
+            for url in streams {
+                self.get(&url).await;
+                let reply = self.reply().clone();
+                assert!(
+                    reply.status.is_success(),
+                    "{}: {}",
+                    reply.status,
+                    reply.text()
+                );
+                let Some(next) = reply.link("next") else {
+                    assert_eq!(reply.link("canonical"), None);
+                    continue;
+                };
+                following.push(next);
+                let revision: u64 = reply.header("Revision").unwrap().parse().unwrap();
+                assert!(
+                    changes.insert(revision, reply).is_none(),
+                    "{revision} twice"
+                );
+            }
+            streams = following;
+        }
+        self.receive(answer);
+        changes.into_values().collect()
     }
 
     /// Reads a feed from the beginning until there are no more changes, leaving the

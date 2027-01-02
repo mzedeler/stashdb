@@ -239,6 +239,32 @@ impl Progress {
     }
 }
 
+/// A part of a feed. Several of them can be read at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stream {
+    /// Counts from 0.
+    pub number: u64,
+    /// How many streams there are.
+    pub count: u64,
+}
+
+impl Stream {
+    /// Whether a change is in this stream. Revisions are dealt out like cards, in rounds of one for
+    /// each stream. Each round begins with a stream that seems random. If it was always the same, and
+    /// the collection only had every 16th revision, one of 16 streams would get everything.
+    ///
+    /// Servers with different versions have to agree about this, so it can't be changed without
+    /// changing the links.
+    fn contains(self, revision: u64) -> bool {
+        const MIXER: u64 = 0x9E37_79B9_7F4A_7C15;
+        // Once isn't enough, because there are distances for which it gives a regular pattern.
+        let mixed = (revision / self.count).wrapping_mul(MIXER);
+        let mixed = (mixed ^ (mixed >> 32)).wrapping_mul(MIXER);
+        let begin = ((mixed >> 32) * self.count) >> 32;
+        (revision % self.count + begin) % self.count == self.number
+    }
+}
+
 /// What a reader of a feed gets next.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Next {
@@ -381,10 +407,7 @@ impl Store {
     ) -> anyhow::Result<Next> {
         let transaction = self.database.begin_read()?;
         let changes = transaction.open_table(CHANGES)?;
-        let horizons = transaction.open_table(HORIZONS)?;
-        let horizon = horizons
-            .get(collection)?
-            .map_or(0, |horizon| horizon.value());
+        let horizon = horizon(&transaction, collection)?;
         if progress.read == 0 {
             progress.begun = last_revision(&changes, collection, horizon)?;
         } else if progress.read.max(progress.begun) < horizon {
@@ -398,20 +421,54 @@ impl Store {
             return Ok(Next::End(progress));
         };
         let (key, path) = entry?;
-        let path = path.value().to_owned();
         progress.read = key.value().1;
-        let state = if path.ends_with('/') {
-            match transaction.open_table(COLLECTIONS)?.get(path.as_str())? {
-                Some(_) => State::Collection,
-                None => State::Deleted,
+        let change = read_change(&transaction, path.value(), with_body)?;
+        Ok(Next::Change(change, progress))
+    }
+
+    /// Returns the last revision in a collection's feed, which is where streams end, or nothing if
+    /// there is no such collection.
+    pub fn last_revision(&self, collection: &str) -> anyhow::Result<Option<u64>> {
+        let transaction = self.database.begin_read()?;
+        if !exists(&transaction, collection)? {
+            return Ok(None);
+        }
+        let changes = transaction.open_table(CHANGES)?;
+        let horizon = horizon(&transaction, collection)?;
+        last_revision(&changes, collection, horizon).map(Some)
+    }
+
+    /// Returns the first change in a stream that its reader hasn't read. The stream ends with the
+    /// last revision from when the reader began.
+    pub fn next_in_stream(
+        &self,
+        collection: &str,
+        mut progress: Progress,
+        stream: Stream,
+        with_body: bool,
+    ) -> anyhow::Result<Next> {
+        let transaction = self.database.begin_read()?;
+        // The feed after the streams would say so too, but only when the reader has read them all.
+        if progress.begun < horizon(&transaction, collection)? {
+            return Ok(Next::Expired);
+        }
+        let changes = transaction.open_table(CHANGES)?;
+        for entry in changes.range(revisions(collection, progress.read))? {
+            let (key, path) = entry?;
+            let revision = key.value().1;
+            if revision > progress.begun {
+                break;
             }
-        } else {
-            match read_object(&transaction, &path, |_| with_body)? {
-                Some((metadata, body)) => State::Object(metadata, body),
-                None => State::Deleted,
+            if stream.contains(revision) {
+                progress.read = revision;
+                let change = read_change(&transaction, path.value(), with_body)?;
+                return Ok(Next::Change(change, progress));
             }
-        };
-        Ok(Next::Change(Change { path, state }, progress))
+        }
+        if !exists(&transaction, collection)? {
+            return Ok(Next::NotFound);
+        }
+        Ok(Next::End(progress))
     }
 
     /// Whether there is something from before a time.
@@ -437,6 +494,27 @@ impl Store {
         transaction.set_quick_repair(true);
         Ok(transaction)
     }
+}
+
+/// Looks up what a path in a feed is now.
+fn read_change(
+    transaction: &ReadTransaction,
+    path: &str,
+    with_body: bool,
+) -> anyhow::Result<Change> {
+    let state = if path.ends_with('/') {
+        match transaction.open_table(COLLECTIONS)?.get(path)? {
+            Some(_) => State::Collection,
+            None => State::Deleted,
+        }
+    } else {
+        match read_object(transaction, path, |_| with_body)? {
+            Some((metadata, body)) => State::Object(metadata, body),
+            None => State::Deleted,
+        }
+    };
+    let path = path.to_owned();
+    Ok(Change { path, state })
 }
 
 fn read_object(
@@ -465,6 +543,13 @@ fn read_object(
 fn exists(transaction: &ReadTransaction, collection: &str) -> anyhow::Result<bool> {
     let changes = transaction.open_table(CHANGES)?;
     Ok(collection == "/" || changes.range(revisions(collection, 0))?.next().is_some())
+}
+
+/// The latest revision of a tombstone that has been removed from a collection, or 0.
+fn horizon(transaction: &ReadTransaction, collection: &str) -> anyhow::Result<u64> {
+    let horizons = transaction.open_table(HORIZONS)?;
+    let horizon = horizons.get(collection)?;
+    Ok(horizon.map_or(0, |horizon| horizon.value()))
 }
 
 /// The keys in `CHANGES` of a collection's changes after a revision.
@@ -738,7 +823,7 @@ fn record_change(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::mem::discriminant;
 
     use proptest::prelude::*;
@@ -1066,6 +1151,172 @@ mod tests {
         paths.map(str::to_owned).collect()
     }
 
+    /// A client that reads all streams first, in any order, and then goes on with the feed. It only
+    /// remembers the links.
+    #[derive(Default)]
+    struct StreamReader {
+        /// The feed after the streams, unless it has to begin.
+        feed: Option<Progress>,
+        streams: Vec<(Stream, Progress)>,
+        /// The latest revision that it has come across for each path.
+        seen: HashMap<String, (u64, bool)>,
+    }
+
+    impl StreamReader {
+        /// Makes one request. Returns whether there may be more.
+        fn read(&mut self, store: &Store, collection: &str, count: u64, choice: usize) -> bool {
+            let Some(feed) = self.feed else {
+                let Some(begun) = store.last_revision(collection).unwrap() else {
+                    return false;
+                };
+                let stream = |number| (Stream { number, count }, Progress { read: 0, begun });
+                self.streams = (0..count).map(stream).collect();
+                self.feed = Some(Progress {
+                    read: begun,
+                    begun: 0,
+                });
+                return true;
+            };
+            let next = if self.streams.is_empty() {
+                store.next_change(collection, feed, true).unwrap()
+            } else {
+                let index = choice % self.streams.len();
+                let (stream, progress) = self.streams[index];
+                let next = store.next_in_stream(collection, progress, stream, true);
+                let next = next.unwrap();
+                match &next {
+                    Next::Change(_, progress) => self.streams[index].1 = *progress,
+                    Next::End(_) => {
+                        self.streams.swap_remove(index);
+                        return true;
+                    }
+                    _ => {}
+                }
+                next
+            };
+            match next {
+                Next::Change(change, progress) => {
+                    if self.streams.is_empty() {
+                        self.feed = Some(Progress {
+                            read: progress.read,
+                            begun: progress.begun_ahead().unwrap_or_default(),
+                        });
+                    }
+                    let latest = (progress.read, change.state != State::Deleted);
+                    // The streams overlap in time, but never in what they return.
+                    let previous = self.seen.insert(change.path, latest);
+                    assert!(previous.is_none_or(|(revision, _)| revision < progress.read));
+                    true
+                }
+                Next::End(_) => false,
+                Next::Expired => {
+                    *self = Self::default();
+                    true
+                }
+                Next::NotFound => {
+                    *self = Self::default();
+                    false
+                }
+            }
+        }
+
+        fn paths(&self) -> BTreeSet<String> {
+            let seen = self.seen.iter().filter(|(_, (_, exists))| *exists);
+            seen.map(|(path, _)| path.clone()).collect()
+        }
+    }
+
+    /// Returns the number of the stream that gets a revision. There is always exactly one.
+    fn owner(revision: u64, count: u64) -> u64 {
+        let owners: Vec<_> = (0..count)
+            .filter(|number| {
+                let number = *number;
+                Stream { number, count }.contains(revision)
+            })
+            .collect();
+        assert_eq!(owners.len(), 1, "revision {revision} of {count} streams");
+        owners[0]
+    }
+
+    /// Links can be followed on servers with other versions.
+    #[test]
+    fn streams_never_change() {
+        let owners: Vec<_> = (1..=12).map(|revision| owner(revision, 4)).collect();
+        assert_eq!(owners, [1, 2, 3, 2, 3, 0, 1, 3, 0, 1, 2, 2]);
+        assert_eq!(owner(u64::MAX, 64), 26);
+        assert_eq!(owner(u64::MAX, 1), 0);
+    }
+
+    /// No stream gets much more than the others, or has to skip much to find its next change. Other
+    /// collections may use up the revisions in between. Some of the distances are difficult, because
+    /// they are like a pattern in how the beginnings of the rounds are chosen.
+    #[test]
+    fn streams_are_about_equally_long() {
+        const CHANGES: u64 = 10_000;
+        for count in [2, 3, 4, 16, 64] {
+            for distance in [1, 2, 3, 7, 16, 64, 233, 1000, 1024, 10_336, 43_784] {
+                let mut lengths = vec![0; count as usize];
+                let mut latest = vec![0; count as usize];
+                for number in 1..=CHANGES {
+                    let owner = owner(number * distance, count) as usize;
+                    lengths[owner] += 1;
+                    let skipped = number - latest[owner];
+                    latest[owner] = number;
+                    assert!(skipped < count * 20, "{count} streams, every {distance}");
+                }
+                let longest = *lengths.iter().max().unwrap();
+                assert!(
+                    longest <= CHANGES / count * 3 / 2,
+                    "{count} streams, every {distance}: {lengths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streams_can_have_few_of_the_revisions() {
+        let directory = TempDir::new().unwrap();
+        let store = Store::open(directory.path()).unwrap();
+        let commands: Vec<_> = (0..64 * 200)
+            .map(|number| {
+                let collection = match number {
+                    _ if number % 16 == 0 => "every-16th",
+                    _ if number % 64 == 1 => "every-64th",
+                    _ => "other",
+                };
+                put(&format!("/{collection}/{number}"), "", Condition::default())
+            })
+            .collect();
+        store.apply(&commands, b"").unwrap();
+        for collection in ["/every-16th/", "/every-64th/"] {
+            for count in [16, 64] {
+                assert_eq!(
+                    read_streams(&store, collection, count),
+                    feed(&store, collection)
+                );
+            }
+        }
+    }
+
+    /// Reads all streams to the end, and returns the changes in the order of their revisions.
+    fn read_streams(store: &Store, collection: &str, count: u64) -> Vec<Change> {
+        let begun = store.last_revision(collection).unwrap().unwrap_or_default();
+        let mut changes = BTreeMap::new();
+        for number in 0..count {
+            let stream = Stream { number, count };
+            let mut progress = Progress { read: 0, begun };
+            while let Next::Change(change, next) = store
+                .next_in_stream(collection, progress, stream, true)
+                .unwrap()
+            {
+                assert!(next.read > progress.read);
+                assert!(changes.insert(next.read, change).is_none(), "twice");
+                progress = next;
+            }
+        }
+        changes.into_values().collect()
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -1163,6 +1414,10 @@ mod tests {
                     .collect();
                 prop_assert_eq!(&actual, &expected);
 
+                // All streams together have the same.
+                for count in [1, 3, 64] {
+                    prop_assert_eq!(read_streams(&store, collection, count), feed(&store, collection));
+                }
             }
             let transaction = store.database.begin_read().unwrap();
             let bodies = transaction.open_table(BODIES).unwrap();
@@ -1183,6 +1438,7 @@ mod tests {
             let directory = TempDir::new().unwrap();
             let store = Store::open(directory.path()).unwrap();
             let mut readers = vec![(BTreeSet::new(), Progress::default()); 3];
+            let mut stream_reader = StreamReader::default();
             let mut expired = false;
             let mut read = |store: &Store, (seen, progress): &mut (BTreeSet<String>, Progress)| {
                 match store.next_change(COLLECTION, *progress, true).unwrap() {
@@ -1236,6 +1492,7 @@ mod tests {
                     }
                     _ => {
                         read(&store, &mut readers[reader]);
+                        stream_reader.read(&store, COLLECTION, 3, age as usize);
                     }
                 }
             }
@@ -1256,6 +1513,12 @@ mod tests {
                 }
                 prop_assert_eq!(&reader.0, &objects);
             }
+            let mut steps = 0;
+            while stream_reader.read(&store, COLLECTION, 3, steps) {
+                steps += 1;
+                prop_assert!(steps < 100, "the reader never gets to the end");
+            }
+            prop_assert_eq!(stream_reader.paths(), objects);
         }
     }
 

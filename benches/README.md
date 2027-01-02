@@ -90,7 +90,9 @@ names, `get/not-modified`, `feed/all-1000-with-head` and `feed/long-poll`.
 - **Deleted rows leave nothing behind**, while stashdb remembers deletions for its feeds.
 - **stashdb compresses** the objects, and sends them compressed. rqlite sends them as they are, inside of
   JSON.
-- **stashdb sends one object per answer** in a feed, and rqlite all rows in one.
+- **stashdb sends one object per answer** in a feed, and rqlite all rows in one. A client that needs a whole
+  feed quickly reads it in [streams](../tests/features/4_collections/streams.feature.md), so
+  `feed/all-10000-in-16-streams` is the one to set beside `feed/all-10000` with rqlite.
 
 ## What is measured
 
@@ -112,7 +114,8 @@ the benchmark says otherwise.
 | `get/existing-16-clients`       | a `GET` by one of 16 clients that read at the same time            |
 | `get/not-modified`              | a `GET` with `If-None-Match` that gets `304`                       |
 | `feed/all-10000`                | reading a feed with 10,000 objects to the end, one after the other |
-| `feed/all-1000-with-head`       | the same with `HEAD` and 1,000 objects, for the paths alone        |
+| `feed/all-10000-in-16-streams`  | the same, but in 16 streams that are read at the same time         |
+| `feed/all-1000-with-head`       | one after the other with `HEAD` and 1,000 objects, for the paths   |
 | `feed/one-new`                  | following the `next` link right after something was stored         |
 | `feed/one-new-through-follower` | the same, read from a server that doesn't lead                     |
 | `feed/one-new-16-clients`       | the same by one of 16 clients that all want the same object        |

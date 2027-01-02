@@ -18,6 +18,8 @@ At the end of the feed the status is `204`, and there is no canonical link. The 
 the next link and tries it again later, or waits with [Long
 polling](long_polling.feature.md).
 
+A client that reads many changes can do that faster in several [streams](streams.feature.md).
+
 ## Background:
 
 * Given a running server

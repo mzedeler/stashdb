@@ -89,6 +89,19 @@ The server that leads decides about it, and the others pass it on.
 * And I follow the `next` link
 * Then the body is `2`
 
+### Scenario: Reading streams from another server
+
+* Given 12 objects in `/c/`
+* When I use server 1
+* And I GET `/c/?streams=4`
+* And I use server 2
+* And I read all streams to the end
+* Then together, they had all 12 objects in `/c/` in the order they were written
+* When I use server 3
+* And the object `/c/new` contains `2`
+* And I follow the `next` link
+* Then the body is `2`
+
 ### Scenario: Waiting on one server for a change on another
 
 * Given the object `/a` contains `1`
