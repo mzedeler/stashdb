@@ -1,13 +1,15 @@
-//! How long the most common operations take, with one server and with three. See
-//! `benches/README.md`.
+//! How long the most common operations take, with one server and with three, and how long the same
+//! takes with rqlite. See `benches/README.md`.
+
+mod rqlite;
+mod servers;
 
 // It is for the scenarios, which need more of it.
 #[allow(dead_code)]
 #[path = "../../tests/cucumber/server.rs"]
 mod server;
-mod servers;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
+use crate::rqlite::{Level, ONE_CHANGED, RESULT, ROWS, Rqlite, first_row, new_id, text};
 use crate::servers::{Servers, Through, document, finish};
 
 const ONE: (usize, &str) = (1, "1-server");
@@ -70,16 +73,50 @@ impl Benchmark {
     /// prepared first. `run` does the operation a number of times, and returns how long that took,
     /// without what it had to do in between.
     fn measure<State>(
-        self,
+        &self,
         criterion: &mut Criterion,
         prepare: impl AsyncFn(&Arc<Servers>) -> State,
         run: impl AsyncFn(&Arc<Servers>, &State, u64) -> Duration,
+    ) {
+        self.measure_system(criterion, "", Servers::start, Servers::stop, prepare, run);
+    }
+
+    /// Measures the same operation with rqlite, if it is there.
+    fn measure_rqlite<State>(
+        &self,
+        criterion: &mut Criterion,
+        prepare: impl AsyncFn(&Arc<Rqlite>) -> State,
+        run: impl AsyncFn(&Arc<Rqlite>, &State, u64) -> Duration,
+    ) {
+        self.measure_rqlite_as(criterion, "-rqlite", prepare, run);
+    }
+
+    fn measure_rqlite_as<State>(
+        &self,
+        criterion: &mut Criterion,
+        system: &str,
+        prepare: impl AsyncFn(&Arc<Rqlite>) -> State,
+        run: impl AsyncFn(&Arc<Rqlite>, &State, u64) -> Duration,
+    ) {
+        if rqlite::EXECUTABLE.is_some() {
+            self.measure_system(criterion, system, Rqlite::start, Rqlite::stop, prepare, run);
+        }
+    }
+
+    fn measure_system<System, State>(
+        &self,
+        criterion: &mut Criterion,
+        system: &str,
+        start: impl AsyncFn(usize) -> Arc<System>,
+        stop: impl AsyncFn(Arc<System>),
+        prepare: impl AsyncFn(&Arc<System>) -> State,
+        run: impl AsyncFn(&Arc<System>, &State, u64) -> Duration,
     ) {
         let runtime = Runtime::new().unwrap();
         let mut group = criterion.benchmark_group(self.operation);
         group.sampling_mode(SamplingMode::Flat);
         group.sample_size(self.samples);
-        group.throughput(self.throughput);
+        group.throughput(self.throughput.clone());
         let sizes: &[_] = match self.through {
             Through::Leader => &[ONE, CLUSTER],
             Through::Follower => &[CLUSTER],
@@ -87,10 +124,11 @@ impl Benchmark {
         for (count, name) in sizes {
             // Only if this benchmark was asked for.
             let mut prepared = None;
-            group.bench_function(BenchmarkId::new(&self.variant, name), |bencher| {
+            let id = BenchmarkId::new(&self.variant, format!("{name}{system}"));
+            group.bench_function(id, |bencher| {
                 let (servers, state) = prepared.get_or_insert_with(|| {
                     runtime.block_on(async {
-                        let servers = Servers::start(*count).await;
+                        let servers = start(*count).await;
                         let state = prepare(&servers).await;
                         (servers, state)
                     })
@@ -98,7 +136,7 @@ impl Benchmark {
                 bencher.iter_custom(|times| runtime.block_on(run(servers, state, times)));
             });
             if let Some((servers, _)) = prepared {
-                runtime.block_on(servers.stop());
+                runtime.block_on(stop(servers));
             }
         }
         group.finish();
@@ -134,7 +172,7 @@ where
     start.elapsed()
 }
 
-async fn nothing(_: &Arc<Servers>) {}
+async fn nothing<System>(_: &Arc<System>) {}
 
 async fn small_objects(servers: &Arc<Servers>) -> Vec<String> {
     servers.fill("/c/", OBJECTS, SMALL).await
@@ -144,53 +182,81 @@ async fn large_objects(servers: &Arc<Servers>) -> Vec<String> {
     servers.fill("/c/", LARGE_OBJECTS, LARGE).await
 }
 
+async fn small_rows(rqlite: &Arc<Rqlite>) -> Vec<String> {
+    rqlite.fill(OBJECTS, SMALL).await
+}
+
+async fn large_rows(rqlite: &Arc<Rqlite>) -> Vec<String> {
+    rqlite.fill(LARGE_OBJECTS, LARGE).await
+}
+
 fn put(criterion: &mut Criterion) {
     for (variant, through) in [
         ("new", Through::Leader),
         ("new-through-follower", Through::Follower),
     ] {
-        Benchmark::new("put", variant).through(through).measure(
-            criterion,
-            nothing,
-            async |servers, (), times| {
-                let body = document(SMALL);
-                repeat(times, async |_| {
-                    let path = servers.new_path("/c/");
-                    let request = servers.put_new(through, &path, body.clone());
-                    finish(request, StatusCode::CREATED).await;
-                })
-                .await
-            },
-        );
-    }
-    Benchmark::new("put", "new-16-clients").measure(
-        criterion,
-        nothing,
-        async |servers, (), times| {
+        let benchmark = Benchmark::new("put", variant).through(through);
+        benchmark.measure(criterion, nothing, async |servers, (), times| {
             let body = document(SMALL);
-            repeat_together(times, |_| {
+            repeat(times, async |_| {
                 let path = servers.new_path("/c/");
-                let request = servers.put_new(Through::Leader, &path, body.clone());
-                async move {
-                    finish(request, StatusCode::CREATED).await;
-                }
+                let request = servers.put_new(through, &path, body.clone());
+                finish(request, StatusCode::CREATED).await;
             })
             .await
-        },
-    );
-    Benchmark::new("put", "refused").measure(
-        criterion,
-        small_objects,
-        async |servers, paths, times| {
+        });
+        benchmark.measure_rqlite(criterion, nothing, async |rqlite, (), times| {
             let body = document(SMALL);
-            repeat(times, async |number| {
-                let path = &paths[number % paths.len()];
-                let request = servers.put_new(Through::Leader, path, body.clone());
-                finish(request, StatusCode::PRECONDITION_FAILED).await;
+            repeat(times, async |_| {
+                let request = rqlite.insert(through, &new_id(), text(&body));
+                rqlite::finish(request, ONE_CHANGED).await;
             })
             .await
-        },
-    );
+        });
+    }
+    let benchmark = Benchmark::new("put", "new-16-clients");
+    benchmark.measure(criterion, nothing, async |servers, (), times| {
+        let body = document(SMALL);
+        repeat_together(times, |_| {
+            let path = servers.new_path("/c/");
+            let request = servers.put_new(Through::Leader, &path, body.clone());
+            async move {
+                finish(request, StatusCode::CREATED).await;
+            }
+        })
+        .await
+    });
+    benchmark.measure_rqlite(criterion, nothing, async |rqlite, (), times| {
+        let body = document(SMALL);
+        repeat_together(times, |_| {
+            let request = rqlite.insert(Through::Leader, &new_id(), text(&body));
+            async move {
+                rqlite::finish(request, ONE_CHANGED).await;
+            }
+        })
+        .await
+    });
+    let benchmark = Benchmark::new("put", "refused");
+    benchmark.measure(criterion, small_objects, async |servers, paths, times| {
+        let body = document(SMALL);
+        repeat(times, async |number| {
+            let path = &paths[number % paths.len()];
+            let request = servers.put_new(Through::Leader, path, body.clone());
+            finish(request, StatusCode::PRECONDITION_FAILED).await;
+        })
+        .await
+    });
+    benchmark.measure_rqlite(criterion, small_rows, async |rqlite, ids, times| {
+        let body = document(SMALL);
+        repeat(times, async |number| {
+            let id = &ids[number % ids.len()];
+            let request = rqlite.insert(Through::Leader, id, text(&body));
+            let answer = rqlite::finish(request, RESULT).await;
+            let is_new = answer.beginning.contains(ONE_CHANGED);
+            assert!(!is_new, "the row didn't exist");
+        })
+        .await
+    });
     let replace = async |servers: &Arc<Servers>, paths: &Vec<String>, size, times| {
         // Different each time, like real changes.
         let bodies = [document(size), document(size)];
@@ -201,17 +267,31 @@ fn put(criterion: &mut Criterion) {
         })
         .await
     };
-    Benchmark::new("put", "existing").measure(
-        criterion,
-        small_objects,
-        async |servers, paths, times| replace(servers, paths, SMALL, times).await,
-    );
+    let replace_rows = async |rqlite: &Arc<Rqlite>, ids: &Vec<String>, size, times| {
+        let bodies = [document(size), document(size)];
+        repeat(times, async |number| {
+            let id = &ids[number % ids.len()];
+            let body = &bodies[number / ids.len() % 2];
+            rqlite::finish(rqlite.replace(id, text(body)), ONE_CHANGED).await;
+        })
+        .await
+    };
+    let benchmark = Benchmark::new("put", "existing");
+    benchmark.measure(criterion, small_objects, async |servers, paths, times| {
+        replace(servers, paths, SMALL, times).await
+    });
+    benchmark.measure_rqlite(criterion, small_rows, async |rqlite, ids, times| {
+        replace_rows(rqlite, ids, SMALL, times).await
+    });
     // Not new ones, because they would need too much space.
-    Benchmark::new("put", "existing-1MiB")
-        .throughput(Throughput::Bytes(LARGE as u64))
-        .measure(criterion, large_objects, async |servers, paths, times| {
-            replace(servers, paths, LARGE, times).await
-        });
+    let benchmark =
+        Benchmark::new("put", "existing-1MiB").throughput(Throughput::Bytes(LARGE as u64));
+    benchmark.measure(criterion, large_objects, async |servers, paths, times| {
+        replace(servers, paths, LARGE, times).await
+    });
+    benchmark.measure_rqlite(criterion, large_rows, async |rqlite, ids, times| {
+        replace_rows(rqlite, ids, LARGE, times).await
+    });
 }
 
 fn post(criterion: &mut Criterion) {
@@ -226,7 +306,8 @@ fn post(criterion: &mut Criterion) {
 }
 
 fn delete(criterion: &mut Criterion) {
-    Benchmark::new("delete", "existing").measure(
+    let benchmark = Benchmark::new("delete", "existing");
+    benchmark.measure(
         criterion,
         // So that the collection never becomes empty, which would be more work.
         small_objects,
@@ -239,6 +320,13 @@ fn delete(criterion: &mut Criterion) {
             .await
         },
     );
+    benchmark.measure_rqlite(criterion, small_rows, async |rqlite, _, times| {
+        let ids = rqlite.fill(times as usize, SMALL).await;
+        repeat(times, async |number| {
+            rqlite::finish(rqlite.delete(&ids[number]), ONE_CHANGED).await;
+        })
+        .await
+    });
 }
 
 fn get(criterion: &mut Criterion) {
@@ -249,23 +337,38 @@ fn get(criterion: &mut Criterion) {
         })
         .await
     };
-    Benchmark::new("get", "existing").measure(criterion, small_objects, read);
-    Benchmark::new("get", "existing-1MiB")
-        .throughput(Throughput::Bytes(LARGE as u64))
-        .measure(criterion, large_objects, read);
-    Benchmark::new("get", "existing-16-clients").measure(
-        criterion,
-        small_objects,
-        async |servers, paths, times| {
-            repeat_together(times, |number| {
-                let request = servers.request(Method::GET, &paths[number % paths.len()]);
-                async move {
-                    finish(request, StatusCode::OK).await;
-                }
-            })
-            .await
-        },
-    );
+    let read_rows = async |rqlite: &Arc<Rqlite>, ids: &Vec<String>, times| {
+        repeat(times, async |number| {
+            rqlite::finish(rqlite.get(&ids[number % ids.len()]), ROWS).await;
+        })
+        .await
+    };
+    let benchmark = Benchmark::new("get", "existing");
+    benchmark.measure(criterion, small_objects, read);
+    benchmark.measure_rqlite(criterion, small_rows, read_rows);
+    let benchmark =
+        Benchmark::new("get", "existing-1MiB").throughput(Throughput::Bytes(LARGE as u64));
+    benchmark.measure(criterion, large_objects, read);
+    benchmark.measure_rqlite(criterion, large_rows, read_rows);
+    let benchmark = Benchmark::new("get", "existing-16-clients");
+    benchmark.measure(criterion, small_objects, async |servers, paths, times| {
+        repeat_together(times, |number| {
+            let request = servers.request(Method::GET, &paths[number % paths.len()]);
+            async move {
+                finish(request, StatusCode::OK).await;
+            }
+        })
+        .await
+    });
+    benchmark.measure_rqlite(criterion, small_rows, async |rqlite, ids, times| {
+        repeat_together(times, |number| {
+            let request = rqlite.get(&ids[number % ids.len()]);
+            async move {
+                rqlite::finish(request, ROWS).await;
+            }
+        })
+        .await
+    });
     Benchmark::new("get", "not-modified").measure(
         criterion,
         async |servers| {
@@ -312,21 +415,37 @@ fn feed(criterion: &mut Criterion) {
         (format!("all-{count}"), Method::GET, count),
         ("all-1000-with-head".to_owned(), Method::HEAD, 1000),
     ] {
-        Benchmark::new("feed", &variant)
+        let benchmark = Benchmark::new("feed", &variant)
             .throughput(Throughput::Elements(count as u64))
-            .samples(10)
-            .measure(
+            .samples(10);
+        benchmark.measure(
+            criterion,
+            async |servers| {
+                servers.fill("/c/", count, SMALL).await;
+            },
+            async |servers, (), times| {
+                repeat(times, async |_| {
+                    traverse(servers, method.clone(), "/c/", count).await;
+                })
+                .await
+            },
+        );
+        if method == Method::GET {
+            benchmark.measure_rqlite(
                 criterion,
-                async |servers| {
-                    servers.fill("/c/", count, SMALL).await;
+                async |rqlite| {
+                    rqlite.fill(count, SMALL).await;
                 },
-                async |servers, (), times| {
+                async |rqlite, (), times| {
                     repeat(times, async |_| {
-                        traverse(servers, method.clone(), "/c/", count).await;
+                        let request = rqlite.after(Through::Leader, Level::Linearizable, 0);
+                        let answer = rqlite::finish(request, &first_row(1)).await;
+                        assert!(answer.size > count * SMALL, "there are rows missing");
                     })
                     .await
                 },
             );
+        }
     }
 
     // Each round continues where the one before has ended.
@@ -334,48 +453,81 @@ fn feed(criterion: &mut Criterion) {
         servers.fill("/c/", OBJECTS, SMALL).await;
         RefCell::new(traverse(servers, Method::GET, "/c/", OBJECTS).await)
     };
+    let begin_rows = async |rqlite: &Arc<Rqlite>| {
+        rqlite.fill(OBJECTS, SMALL).await;
+        Cell::new(OBJECTS)
+    };
     for (variant, through) in [
         ("one-new", Through::Leader),
         ("one-new-through-follower", Through::Follower),
     ] {
-        Benchmark::new("feed", variant).through(through).measure(
-            criterion,
-            begin,
-            async |servers, position, times| {
-                let mut url = position.take();
-                let mut total = Duration::ZERO;
-                for _ in 0..times {
-                    servers.fill("/c/", 1, SMALL).await;
-                    let start = Instant::now();
-                    let request = servers.request_through(through, Method::GET, &url);
-                    let response = finish(request, StatusCode::OK).await;
-                    total += start.elapsed();
-                    url = next(&response);
-                }
-                position.replace(url);
-                total
-            },
-        );
+        let benchmark = Benchmark::new("feed", variant).through(through);
+        benchmark.measure(criterion, begin, async |servers, position, times| {
+            let mut url = position.take();
+            let mut total = Duration::ZERO;
+            for _ in 0..times {
+                servers.fill("/c/", 1, SMALL).await;
+                let start = Instant::now();
+                let request = servers.request_through(through, Method::GET, &url);
+                let response = finish(request, StatusCode::OK).await;
+                total += start.elapsed();
+                url = next(&response);
+            }
+            position.replace(url);
+            total
+        });
+        for (system, level) in [
+            ("-rqlite", Level::Linearizable),
+            ("-rqlite-strong", Level::Strong),
+        ] {
+            benchmark.measure_rqlite_as(
+                criterion,
+                system,
+                begin_rows,
+                async |rqlite, last, times| {
+                    let mut total = Duration::ZERO;
+                    for _ in 0..times {
+                        rqlite.fill(1, SMALL).await;
+                        let position = last.get();
+                        last.set(position + 1);
+                        let start = Instant::now();
+                        let request = rqlite.after(through, level, position);
+                        rqlite::finish(request, &first_row(position + 1)).await;
+                        total += start.elapsed();
+                    }
+                    total
+                },
+            );
+        }
     }
     // Many readers want the same change.
-    Benchmark::new("feed", "one-new-16-clients").measure(
-        criterion,
-        begin,
-        async |servers, position, times| {
-            let url = position.take();
-            servers.fill("/c/", 1, SMALL).await;
-            let elapsed = repeat_together(times, |_| {
-                let request = servers.request(Method::GET, &url);
-                async move {
-                    finish(request, StatusCode::OK).await;
-                }
-            })
-            .await;
+    let benchmark = Benchmark::new("feed", "one-new-16-clients");
+    benchmark.measure(criterion, begin, async |servers, position, times| {
+        let url = position.take();
+        servers.fill("/c/", 1, SMALL).await;
+        let elapsed = repeat_together(times, |_| {
             let request = servers.request(Method::GET, &url);
-            position.replace(next(&finish(request, StatusCode::OK).await));
-            elapsed
-        },
-    );
+            async move {
+                finish(request, StatusCode::OK).await;
+            }
+        })
+        .await;
+        let request = servers.request(Method::GET, &url);
+        position.replace(next(&finish(request, StatusCode::OK).await));
+        elapsed
+    });
+    benchmark.measure_rqlite(criterion, begin_rows, async |rqlite, last, times| {
+        rqlite.fill(1, SMALL).await;
+        let position = last.get();
+        last.set(position + 1);
+        repeat_together(times, |_| {
+            let request = rqlite.after(Through::Leader, Level::Linearizable, position);
+            async move {
+                rqlite::finish(request, &first_row(position + 1)).await;
+            }
+        })
+        .await
+    });
     // From the beginning of a PUT until a reader that was waiting has the object.
     Benchmark::new("feed", "long-poll").measure(
         criterion,
@@ -410,27 +562,39 @@ fn feed(criterion: &mut Criterion) {
 
 /// One of ten operations is a write.
 fn mixed(criterion: &mut Criterion) {
-    Benchmark::new("mixed", "16-clients").measure(
-        criterion,
-        small_objects,
-        async |servers, paths, times| {
-            let body = document(SMALL);
-            repeat_together(times, |number| {
-                let (request, expected) = if number % 10 == 0 {
-                    let path = servers.new_path("/c/");
-                    let request = servers.put_new(Through::Leader, &path, body.clone());
-                    (request, StatusCode::CREATED)
-                } else {
-                    let path = &paths[number % paths.len()];
-                    (servers.request(Method::GET, path), StatusCode::OK)
-                };
-                async move {
-                    finish(request, expected).await;
-                }
-            })
-            .await
-        },
-    );
+    let benchmark = Benchmark::new("mixed", "16-clients");
+    benchmark.measure(criterion, small_objects, async |servers, paths, times| {
+        let body = document(SMALL);
+        repeat_together(times, |number| {
+            let (request, expected) = if number % 10 == 0 {
+                let path = servers.new_path("/c/");
+                let request = servers.put_new(Through::Leader, &path, body.clone());
+                (request, StatusCode::CREATED)
+            } else {
+                let path = &paths[number % paths.len()];
+                (servers.request(Method::GET, path), StatusCode::OK)
+            };
+            async move {
+                finish(request, expected).await;
+            }
+        })
+        .await
+    });
+    benchmark.measure_rqlite(criterion, small_rows, async |rqlite, ids, times| {
+        let body = document(SMALL);
+        repeat_together(times, |number| {
+            let (request, expected) = if number % 10 == 0 {
+                let request = rqlite.insert(Through::Leader, &new_id(), text(&body));
+                (request, ONE_CHANGED)
+            } else {
+                (rqlite.get(&ids[number % ids.len()]), ROWS)
+            };
+            async move {
+                rqlite::finish(request, expected).await;
+            }
+        })
+        .await
+    });
 }
 
 criterion_group! {

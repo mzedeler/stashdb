@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::server::Server;
 
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(20);
 
 /// The server that a request is sent to. In a cluster it makes a difference whether it leads.
 #[derive(Clone, Copy)]
@@ -33,10 +33,7 @@ pub struct Servers {
 
 impl Servers {
     pub async fn start(count: usize) -> Arc<Self> {
-        // Not in `/tmp`, which is in memory on some systems.
-        let parent = std::env::var_os("STASHDB_BENCH_DIR");
-        let parent = parent.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
-        let directory = TempDir::new_in(parent).expect("can't create a directory");
+        let directory = directory();
         let addresses = free_addresses(count);
         let cluster: Vec<_> = (1..)
             .zip(&addresses)
@@ -175,8 +172,16 @@ pub fn document(size: usize) -> Bytes {
     text.into()
 }
 
+/// A new directory for data.
+pub fn directory() -> TempDir {
+    // Not in `/tmp`, which is in memory on some systems.
+    let parent = std::env::var_os("STASHDB_BENCH_DIR");
+    let parent = parent.unwrap_or_else(|| env!("CARGO_TARGET_TMPDIR").into());
+    TempDir::new_in(parent).expect("can't create a directory")
+}
+
 /// Addresses that the servers can tell each other before they use them.
-fn free_addresses(count: usize) -> Vec<String> {
+pub fn free_addresses(count: usize) -> Vec<String> {
     // All at once, so that they are different.
     let listeners: Vec<_> = (0..count)
         .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())

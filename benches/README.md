@@ -35,6 +35,63 @@ taskset -c 0-2,6-8 cargo bench --bench operations -- get
 
 Compare only with results that were made in the same way.
 
+## Comparing with rqlite
+
+[rqlite](https://rqlite.io) also stores data safely on several servers, with Raft, but in SQL tables. The
+same operations can be measured with it in the same run. That shows where stashdb could be faster, and
+where it already is.
+
+rqlite is left out unless you say where its server is. Get the same version each time, here 10.11.2 for
+Linux on 64-bit Intel and AMD:
+
+```sh
+curl -LO https://github.com/rqlite/rqlite/releases/download/v10.11.2/rqlite-v10.11.2-linux-amd64.tar.gz
+echo "90bcbc743bc40233dfdde00c83aae5aad09e8451302cf1b9ab255501611c9fb3  rqlite-v10.11.2-linux-amd64.tar.gz" | sha256sum --check
+tar xzf rqlite-v10.11.2-linux-amd64.tar.gz
+export STASHDB_BENCH_RQLITED=$PWD/rqlite-v10.11.2-linux-amd64/rqlited
+cargo bench --bench operations                  # both, in about eight minutes
+cargo bench --bench operations -- rqlite        # only rqlite
+```
+
+Don't use version 8.38.0 or older. There, a mistake in rqlite turns every `linearizable` read into a
+`strong` one, which takes many times as long.
+
+The results of rqlite follow those of stashdb, and their names end in `-rqlite`, as in
+`put/new/3-servers-rqlite`.
+
+### What rqlite does for each operation
+
+The objects are rows of a table with a position that grows, a unique id and the body. The client, the
+bodies, the ids and the number of clients are the same as for stashdb.
+
+| Benchmark           | With rqlite                                                            |
+|---------------------|------------------------------------------------------------------------|
+| `put/new…`          | `INSERT … ON CONFLICT DO NOTHING`                                      |
+| `put/refused`       | the same for an id that is in use, which changes nothing               |
+| `put/existing…`     | `REPLACE`, so that the row gets a new position, like an object in a feed |
+| `delete/existing`   | `DELETE`                                                               |
+| `get/existing…`     | `SELECT` of one body by its id                                         |
+| `feed/all-10000`    | one `SELECT` that returns all rows                                     |
+| `feed/one-new…`     | `SELECT` of the rows after a position                                  |
+| `mixed/16-clients`  | the same `SELECT` by id and `INSERT`                                   |
+
+Some benchmarks have no counterpart, because rqlite can't do the same: `post/new`, as it doesn't make up
+names, `get/not-modified`, `feed/all-1000-with-head` and `feed/long-poll`.
+
+### What isn't the same
+
+- **Reads** use the level `linearizable`. Like stashdb, rqlite then asks a majority before it answers, and
+  a read sees every write that was answered before. Names that end in `-rqlite-strong` use the level
+  `strong`, which promises the same, but writes the read to the log. rqlite's documentation advises
+  against it. rqlite's default is `weak`, which can miss new data.
+- **Writes** are answered when a majority has them in its log on the disk. stashdb then also waits until
+  the leader has them in its store on the disk. rqlite doesn't, and restores its table from the log after
+  a crash. So an answered write is equally safe with both.
+- **Deleted rows leave nothing behind**, while stashdb remembers deletions for its feeds.
+- **stashdb compresses** the objects, and sends them compressed. rqlite sends them as they are, inside of
+  JSON.
+- **stashdb sends one object per answer** in a feed, and rqlite all rows in one.
+
 ## What is measured
 
 The objects are JSON with 600 bytes, their names are random, and there is one client, unless the name of
